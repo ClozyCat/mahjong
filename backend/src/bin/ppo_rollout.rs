@@ -411,19 +411,9 @@ fn build_rollout_tasks(args: &RolloutArgs, pool_models: &[String]) -> Vec<Rollou
     };
     let pool_deals = total_dup_deals.saturating_sub(anchor_deals);
 
+    // Schedule longer 4-rotation Duplicate1v3 tasks first, shorter 1-hand SelfPlay tasks last
+    // so worker threads finish evenly with minimal tail latency.
     let mut deal_idx = 0_usize;
-    for _ in 0..sp_hands {
-        let hand_seed = args
-            .seed
-            .wrapping_add((deal_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        tasks.push(RolloutTask::SelfPlay {
-            deal_idx,
-            hand_seed,
-            dealer_seat: deal_idx % 4,
-            round_wind: WINDS[(deal_idx / 4) % 4],
-        });
-        deal_idx += 1;
-    }
     for _ in 0..anchor_deals {
         let hand_seed = args
             .seed
@@ -450,6 +440,18 @@ fn build_rollout_tasks(args: &RolloutArgs, pool_models: &[String]) -> Vec<Rollou
             round_wind: WINDS[(deal_idx / 4) % 4],
             opponent_model: pool_models[pick].clone(),
             match_mode: 2,
+        });
+        deal_idx += 1;
+    }
+    for _ in 0..sp_hands {
+        let hand_seed = args
+            .seed
+            .wrapping_add((deal_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        tasks.push(RolloutTask::SelfPlay {
+            deal_idx,
+            hand_seed,
+            dealer_seat: deal_idx % 4,
+            round_wind: WINDS[(deal_idx / 4) % 4],
         });
         deal_idx += 1;
     }

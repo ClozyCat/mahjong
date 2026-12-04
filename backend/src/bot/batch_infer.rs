@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::action_space::{CLAIM_ACTION_COUNT, SELF_KONG_ACTION_COUNT, TILE_KIND_COUNT};
 use super::features::{
@@ -271,17 +271,17 @@ pub fn connect_unix_socket(
         .spawn(move || {
             let mut req_buf = Vec::<u8>::with_capacity(8 + client_bg.max_batch * WIRE_ITEM_BYTES);
             let mut resp_buf = Vec::<u8>::with_capacity(client_bg.max_batch * WIRE_RESP_FLOATS * 4);
-            let wait_slice = Duration::from_micros(350);
+            let max_coalesce = Duration::from_micros(250);
 
             loop {
                 let batch = {
                     let mut guard = client_bg.state.lock().expect("batch queue lock poisoned");
+                    let mut coalesce_start: Option<Instant> = None;
                     loop {
-                        let target = client_bg
-                            .active_workers
-                            .load(Ordering::Acquire)
-                            .clamp(1, client_bg.max_batch);
-                        if guard.pending.len() >= target || (guard.closed && !guard.pending.is_empty())
+                        let active = client_bg.active_workers.load(Ordering::Acquire);
+                        let target = ((active * 3) / 4).max(1).min(client_bg.max_batch);
+                        if guard.pending.len() >= target
+                            || (guard.closed && !guard.pending.is_empty())
                         {
                             break;
                         }
@@ -291,16 +291,17 @@ pub fn connect_unix_socket(
                             return;
                         }
                         if guard.pending.is_empty() {
+                            coalesce_start = None;
                             guard = client_bg.cv.wait(guard).expect("batch cv wait poisoned");
                         } else {
-                            let (next_guard, timeout) = client_bg
-                                .cv
-                                .wait_timeout(guard, wait_slice)
-                                .expect("batch cv timeout poisoned");
-                            guard = next_guard;
-                            if timeout.timed_out() && !guard.pending.is_empty() {
+                            let started = *coalesce_start.get_or_insert_with(Instant::now);
+                            if started.elapsed() >= max_coalesce {
                                 break;
                             }
+                            // Yield briefly without hitting Windows' 15.6ms wait_timeout timer tick.
+                            drop(guard);
+                            thread::yield_now();
+                            guard = client_bg.state.lock().expect("batch queue lock poisoned");
                         }
                     }
                     let take = guard.pending.len().min(client_bg.max_batch * 2);
@@ -429,10 +430,8 @@ pub(crate) fn infer_via_gpu_client(
                 payload,
                 reply: Arc::clone(slot),
             });
-            let target = client
-                .active_workers
-                .load(Ordering::Acquire)
-                .clamp(1, client.max_batch);
+            let active = client.active_workers.load(Ordering::Acquire);
+            let target = ((active * 3) / 4).max(1).min(client.max_batch);
             if guard.pending.len() >= target || guard.pending.len() == 1 {
                 client.cv.notify_one();
             }
