@@ -191,12 +191,9 @@ def test_oracle_value_net_and_counterfactual_baseline() -> None:
 
 
 def test_gpu_infer_server_wire_protocol_roundtrip(tmp_path: Path) -> None:
-    import os
     import socket
     import struct
 
-    if os.name != "posix":
-        pytest.skip("Unix domain sockets only on POSIX")
     torch = pytest.importorskip("torch")
     from model import LightweightActor, ModelConfig
     from ppo_train import GpuInferServer, WIRE_ITEM_BYTES, WIRE_RESP_FLOATS, decode_discard_sequence_gpu
@@ -204,17 +201,19 @@ def test_gpu_infer_server_wire_protocol_roundtrip(tmp_path: Path) -> None:
     cfg = ModelConfig(channels=32)
     model = LightweightActor(cfg).eval()
     ref = LightweightActor(cfg).eval()
-    sock_path = tmp_path / "test_infer.sock"
 
     srv = GpuInferServer(
-        sock_path,
+        None,
         device=torch.device("cpu"),
         amp_enabled=False,
         amp_dtype=None,
         learner_model=model,
         ref_model=ref,
+        use_tcp=True,
     )
-    srv.start()
+    endpoint = srv.start()
+    assert endpoint.startswith("tcp:127.0.0.1:")
+    port = int(endpoint.rsplit(":", 1)[1])
     try:
         bsz = 3
         rng = np.random.default_rng(7)
@@ -231,8 +230,7 @@ def test_gpu_infer_server_wire_protocol_roundtrip(tmp_path: Path) -> None:
             assert len(item) == WIRE_ITEM_BYTES
             frame.extend(item)
 
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
-            cli.connect(str(sock_path))
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as cli:
             cli.sendall(frame)
             need = bsz * WIRE_RESP_FLOATS * 4
             buf = bytearray()

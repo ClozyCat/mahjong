@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock, RwLock,
@@ -22,6 +23,40 @@ pub fn parse_gpu_model_id(path: &Path) -> Option<u32> {
     let s = path.to_str()?;
     let rest = s.strip_prefix(GPU_MODEL_PREFIX)?;
     rest.parse::<u32>().ok()
+}
+
+enum InferStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl Read for InferStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for InferStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
 }
 
 struct ReplySlot {
@@ -173,22 +208,49 @@ fn unpack_scores(bytes: &[u8]) -> NeuralDecisionScores {
     }
 }
 
-#[cfg(unix)]
+fn open_infer_stream(endpoint: &Path) -> Result<InferStream, String> {
+    let endpoint_str = endpoint.to_string_lossy();
+    if let Some(addr) = endpoint_str.strip_prefix("tcp:") {
+        let stream = TcpStream::connect(addr)
+            .map_err(|e| format!("failed to connect GPU infer TCP {addr}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .map_err(|e| format!("set_read_timeout failed: {e}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(60)))
+            .map_err(|e| format!("set_write_timeout failed: {e}"))?;
+        return Ok(InferStream::Tcp(stream));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let stream = UnixStream::connect(endpoint)
+            .map_err(|e| format!("failed to connect GPU infer socket {}: {e}", endpoint.display()))?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .map_err(|e| format!("set_read_timeout failed: {e}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(60)))
+            .map_err(|e| format!("set_write_timeout failed: {e}"))?;
+        Ok(InferStream::Unix(stream))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(format!(
+            "Unix socket '{}' is not supported on Windows; pass 'tcp:127.0.0.1:<port>' instead",
+            endpoint.display()
+        ))
+    }
+}
+
 pub fn connect_unix_socket(
     socket_path: &Path,
     max_batch: usize,
     active_workers: usize,
 ) -> Result<(), String> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path)
-        .map_err(|e| format!("failed to connect GPU infer socket {}: {e}", socket_path.display()))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .map_err(|e| format!("set_read_timeout failed: {e}"))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(60)))
-        .map_err(|e| format!("set_write_timeout failed: {e}"))?;
+    let mut stream = open_infer_stream(socket_path)?;
 
     let client = Arc::new(BatchInferClient {
         state: Mutex::new(QueueState {
@@ -224,7 +286,6 @@ pub fn connect_unix_socket(
                             break;
                         }
                         if guard.closed && guard.pending.is_empty() {
-                            // Clean shutdown signal to Python server
                             let _ = stream.write_all(&[0_u8; 8]);
                             let _ = stream.flush();
                             return;
@@ -246,7 +307,6 @@ pub fn connect_unix_socket(
                     guard.pending.drain(..take).collect::<Vec<_>>()
                 };
 
-                // Group by model_id to send contiguous batched GPU forwards
                 let mut groups: Vec<(u32, Vec<PendingReq>)> = Vec::with_capacity(4);
                 for req in batch {
                     if let Some((_, list)) = groups.iter_mut().find(|(id, _)| *id == req.model_id) {
@@ -310,15 +370,6 @@ pub fn connect_unix_socket(
     *client.dispatcher.lock().expect("dispatcher lock poisoned") = Some(handle);
     *global_slot().write().expect("global client lock poisoned") = Some(client);
     Ok(())
-}
-
-#[cfg(not(unix))]
-pub fn connect_unix_socket(
-    _socket_path: &Path,
-    _max_batch: usize,
-    _active_workers: usize,
-) -> Result<(), String> {
-    Err("GPU Unix socket batch inference is only supported on Unix platforms".to_string())
 }
 
 pub fn worker_finished() {

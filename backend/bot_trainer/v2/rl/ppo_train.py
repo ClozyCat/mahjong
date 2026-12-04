@@ -142,19 +142,22 @@ class OracleValueNet(nn.Module):
 
 
 class GpuInferServer:
-    """Persistent Unix-socket batched GPU inference server for Rust ppo_rollout."""
+    """Persistent Unix-socket or TCP-loopback batched GPU inference server for Rust ppo_rollout."""
 
     def __init__(
         self,
-        socket_path: Path,
+        socket_path: Path | None,
         device: torch.device,
         amp_enabled: bool,
         amp_dtype: torch.dtype | None,
         learner_model: nn.Module,
         ref_model: nn.Module,
         max_pool_models: int = 8,
+        use_tcp: bool | None = None,
     ) -> None:
         self.socket_path = socket_path
+        self.use_tcp = (os.name != "posix" or socket_path is None) if use_tcp is None else use_tcp
+        self.endpoint_str = ""
         self.device = device
         self.amp_enabled = amp_enabled
         self.amp_dtype = amp_dtype
@@ -172,17 +175,27 @@ class GpuInferServer:
         self.total_batches = 0
         self.total_items = 0
 
-    def start(self) -> None:
-        if self.socket_path.exists():
-            self.socket_path.unlink()
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(self.socket_path))
+    def start(self) -> str:
+        if self.use_tcp:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            self.endpoint_str = f"tcp:127.0.0.1:{port}"
+        else:
+            assert self.socket_path is not None
+            if self.socket_path.exists():
+                self.socket_path.unlink()
+            self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(self.socket_path))
+            self.endpoint_str = str(self.socket_path)
         srv.listen(4)
         srv.settimeout(0.5)
         self._server_sock = srv
         self._thread = threading.Thread(target=self._serve_loop, name="gpu-infer-server", daemon=True)
         self._thread.start()
+        return self.endpoint_str
 
     def stop(self) -> None:
         self._stop.set()
@@ -193,7 +206,7 @@ class GpuInferServer:
                 pass
         if self._thread is not None:
             self._thread.join(timeout=5.0)
-        if self.socket_path.exists():
+        if not self.use_tcp and self.socket_path is not None and self.socket_path.exists():
             try:
                 self.socket_path.unlink()
             except OSError:
@@ -245,6 +258,11 @@ class GpuInferServer:
                 break
 
             with conn:
+                if self.use_tcp:
+                    try:
+                        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
                 while not self._stop.is_set():
                     if not self._recv_exact(conn, 8, header_buf):
                         break
@@ -824,7 +842,7 @@ def run_rust_rollout(
     self_play_ratio: float,
     anchor_ratio: float,
     duplicate_1v3: bool = False,
-    infer_socket: Path | None = None,
+    infer_socket: str | Path | None = None,
     infer_batch: int = 64,
     pool_gpu_ids: list[int] | None = None,
 ) -> None:
@@ -1281,7 +1299,7 @@ def main() -> None:
         torch.set_float32_matmul_precision("high")
     amp_cfg = resolve_amp_config(device, requested_amp=not args.no_amp)
 
-    use_gpu_rollout = bool(args.gpu_rollout and os.name == "posix" and device.type == "cuda")
+    use_gpu_rollout = bool(args.gpu_rollout and device.type == "cuda")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -1348,10 +1366,11 @@ def main() -> None:
         print(f"Initialized learner weights from {args.init_checkpoint}", flush=True)
 
     gpu_server: GpuInferServer | None = None
+    infer_endpoint: str | None = None
     infer_socket_path = args.work_dir / "gpu_infer.sock"
     if use_gpu_rollout:
         gpu_server = GpuInferServer(
-            infer_socket_path,
+            infer_socket_path if os.name == "posix" else None,
             device=device,
             amp_enabled=amp_cfg.enabled,
             amp_dtype=amp_cfg.dtype,
@@ -1359,8 +1378,8 @@ def main() -> None:
             ref_model=ref_model,
             max_pool_models=args.pool_size,
         )
-        gpu_server.start()
-        print(f"Started L4 GPU batched inference server at {infer_socket_path}", flush=True)
+        infer_endpoint = gpu_server.start()
+        print(f"Started GPU batched inference server at {infer_endpoint}", flush=True)
 
     current_onnx = args.work_dir / "ppo_current.onnx"
     rollout_dir = args.work_dir / "rollout_latest"
@@ -1418,7 +1437,7 @@ def main() -> None:
                     self_play_ratio=args.self_play_ratio,
                     anchor_ratio=args.anchor_ratio,
                     duplicate_1v3=args.duplicate_1v3,
-                    infer_socket=infer_socket_path,
+                    infer_socket=infer_endpoint,
                     infer_batch=args.infer_batch,
                     pool_gpu_ids=gpu_server.pool_gpu_ids(),
                 )
