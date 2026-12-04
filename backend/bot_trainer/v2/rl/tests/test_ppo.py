@@ -136,3 +136,122 @@ def test_load_rollout_shards_roundtrip(tmp_path: Path) -> None:
     assert data["tile_planes_u8"].shape == (n, 24, 34)
     assert data["legal_mask"].dtype == np.bool_
     assert data["reward"].tolist() == pytest.approx([0.0, 0.32, 0.0, -0.16])
+
+
+def test_decode_discard_sequence_gpu_matches_cpu() -> None:
+    torch = pytest.importorskip("torch")
+    from dataset import decode_discard_sequence_batch
+    from ppo_train import decode_discard_sequence_gpu
+
+    rng = np.random.default_rng(123)
+    bsz = 16
+    compact = np.zeros((bsz, 32, 3), dtype=np.uint8)
+    for b in range(bsz):
+        length = int(rng.integers(0, 33))
+        if length > 0:
+            compact[b, :length, 0] = rng.integers(1, 35, size=length, dtype=np.uint8)
+            compact[b, :length, 1] = rng.integers(1, 5, size=length, dtype=np.uint8)
+            compact[b, length - 1, 2] = 1
+
+    cpu_out = decode_discard_sequence_batch(compact)
+    gpu_out = decode_discard_sequence_gpu(torch.from_numpy(compact))
+    assert torch.allclose(cpu_out, gpu_out, atol=1e-7)
+
+
+def test_oracle_value_net_and_counterfactual_baseline() -> None:
+    torch = pytest.importorskip("torch")
+    from ppo_train import OracleValueNet, apply_counterfactual_baseline, normalize_advantages_by_mode
+
+    net = OracleValueNet(channels=32)
+    bsz = 4
+    v = net(
+        torch.rand(bsz, 24, 34),
+        torch.rand(bsz, 8, 34),
+        torch.rand(bsz, 18),
+        torch.rand(bsz, 12),
+        torch.zeros(bsz, 32, 40),
+    )
+    assert v.shape == (bsz,)
+    v.pow(2).mean().backward()
+
+    adv = np.array([1.0, 0.5, 1.0, 0.5], dtype=np.float32)
+    vals = np.array([0.1, 0.2, 0.1, 0.2], dtype=np.float32)
+    dones = np.array([0, 1, 0, 1], dtype=np.uint8)
+    baselines = np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32)
+    modes = np.array([0, 0, 1, 1], dtype=np.uint8)
+
+    adj = apply_counterfactual_baseline(adv, vals, dones, baselines, modes, coef=0.75)
+    # Mode 0 (4-seat self-play) untouched
+    assert adj[:2].tolist() == pytest.approx([1.0, 0.5], abs=1e-6)
+    # Mode 1 (duplicate 1v3) subtracts 0.75 * (0.5 - 0.1) = 0.3 from entire episode
+    assert adj[2:].tolist() == pytest.approx([0.7, 0.2], abs=1e-6)
+
+    normed = normalize_advantages_by_mode(adj, modes)
+    assert normed.shape == (4,)
+
+
+def test_gpu_infer_server_wire_protocol_roundtrip(tmp_path: Path) -> None:
+    import os
+    import socket
+    import struct
+
+    if os.name != "posix":
+        pytest.skip("Unix domain sockets only on POSIX")
+    torch = pytest.importorskip("torch")
+    from model import LightweightActor, ModelConfig
+    from ppo_train import GpuInferServer, WIRE_ITEM_BYTES, WIRE_RESP_FLOATS, decode_discard_sequence_gpu
+
+    cfg = ModelConfig(channels=32)
+    model = LightweightActor(cfg).eval()
+    ref = LightweightActor(cfg).eval()
+    sock_path = tmp_path / "test_infer.sock"
+
+    srv = GpuInferServer(
+        sock_path,
+        device=torch.device("cpu"),
+        amp_enabled=False,
+        amp_dtype=None,
+        learner_model=model,
+        ref_model=ref,
+    )
+    srv.start()
+    try:
+        bsz = 3
+        rng = np.random.default_rng(7)
+        planes_u8 = rng.integers(0, 5, size=(bsz, 24, 34), dtype=np.uint8)
+        scalars = rng.standard_normal((bsz, 18)).astype("<f4")
+        seq_u8 = np.zeros((bsz, 32, 3), dtype=np.uint8)
+        seq_u8[:, 0, 0] = 5
+        seq_u8[:, 0, 1] = 2
+        seq_u8[:, 0, 2] = 1
+
+        frame = bytearray(struct.pack("<II", 0, bsz))
+        for i in range(bsz):
+            item = planes_u8[i].tobytes() + scalars[i].tobytes() + seq_u8[i].tobytes()
+            assert len(item) == WIRE_ITEM_BYTES
+            frame.extend(item)
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+            cli.connect(str(sock_path))
+            cli.sendall(frame)
+            need = bsz * WIRE_RESP_FLOATS * 4
+            buf = bytearray()
+            while len(buf) < need:
+                chunk = cli.recv(need - len(buf))
+                assert chunk
+                buf.extend(chunk)
+            cli.sendall(struct.pack("<II", 0, 0))
+
+        resp = np.frombuffer(buf, dtype="<f4").reshape(bsz, WIRE_RESP_FLOATS)
+        with torch.no_grad():
+            expected = model(
+                torch.from_numpy(planes_u8).float() * 0.25,
+                torch.from_numpy(scalars),
+                decode_discard_sequence_gpu(torch.from_numpy(seq_u8)),
+            )
+        assert np.allclose(resp[:, :34], expected["discard_logits"].numpy(), atol=1e-5)
+        assert np.allclose(resp[:, 34:41], expected["claim_logits"].numpy(), atol=1e-5)
+        assert np.allclose(resp[:, 46], expected["value_for_risk"].squeeze(-1).numpy(), atol=1e-5)
+    finally:
+        srv.stop()
+

@@ -108,6 +108,11 @@ pub(crate) fn neural_decision_scores_for_context(
 }
 
 pub(crate) fn model_feature_version(model_path: Option<&Path>) -> FeatureVersion {
+    if let Some(path) = model_path {
+        if super::batch_infer::parse_gpu_model_id(path).is_some() {
+            return FeatureVersion::V3;
+        }
+    }
     let resolved = model_path
         .map(resolve_model_path)
         .unwrap_or_else(model_path_from_env);
@@ -168,6 +173,9 @@ pub(crate) fn neural_decision_scores_for_features(
     features: BotFeaturesV2,
 ) -> Option<NeuralDecisionScores> {
     if let Some(path) = model_path {
+        if let Some(model_id) = super::batch_infer::parse_gpu_model_id(path) {
+            return super::batch_infer::infer_via_gpu_client(model_id, &features);
+        }
         let path = resolve_model_path(path);
         return CACHED_SESSIONS
             .with(|sessions| {

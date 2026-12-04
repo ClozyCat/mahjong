@@ -1,4 +1,5 @@
 pub(crate) mod action_space;
+pub mod batch_infer;
 pub mod context;
 pub(crate) mod features;
 pub mod neural;

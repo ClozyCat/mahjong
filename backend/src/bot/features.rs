@@ -8,7 +8,7 @@ use crate::room_scoring::RoomScoringCache;
 const TILE_PLANE_COUNT: usize = 10;
 const SCALAR_FEATURE_COUNT: usize = 13;
 const TILE_PLANE_COUNT_V3: usize = 24;
-const SCALAR_FEATURE_COUNT_V3: usize = 18;
+pub(crate) const SCALAR_FEATURE_COUNT_V3: usize = 18;
 const DISCARD_SEQUENCE_LENGTH: usize = 32;
 const DISCARD_EVENT_FEATURE_COUNT: usize = 40;
 

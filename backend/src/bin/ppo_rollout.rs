@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::Serialize;
 
+use backend::bot::batch_infer;
 use backend::bot::policy::{BotPolicyConfig, PpoTraceStep};
 use backend::core::engine::try_handle_player_action_in_room_state;
 use backend::core::state::{RoomState, SeatState};
@@ -26,6 +27,8 @@ use backend::rules::standard::flow::start_single_round_in_room_state;
 const TILE_KIND_COUNT: usize = 34;
 const TILE_PLANE_COUNT_V3: usize = 24;
 const SCALAR_FEATURE_COUNT_V3: usize = 18;
+const ORACLE_TILE_PLANE_COUNT: usize = 8;
+const ORACLE_SCALAR_COUNT: usize = 12;
 const MAX_ACTIONS_PER_HAND: usize = 600;
 const WINDS: [&str; 4] = ["east", "south", "west", "north"];
 const TILE_KEYS: [&str; TILE_KIND_COUNT] = [
@@ -39,14 +42,46 @@ struct RolloutArgs {
     learner_model: String,
     anchor_model: String,
     opponent_pool: Option<PathBuf>,
+    pool_gpu_ids: Vec<u32>,
+    infer_socket: Option<PathBuf>,
+    infer_batch: usize,
     output_dir: PathBuf,
     hands: usize,
     seed: u64,
     min_fan: i64,
     threads: usize,
     temperature: f32,
+    opp_temperature: f32,
     self_play_ratio: f32,
     anchor_ratio: f32,
+    duplicate_1v3: bool,
+}
+
+#[derive(Clone, Debug)]
+enum RolloutTask {
+    SelfPlay {
+        deal_idx: usize,
+        hand_seed: u64,
+        dealer_seat: usize,
+        round_wind: &'static str,
+    },
+    Single1v3 {
+        deal_idx: usize,
+        hand_seed: u64,
+        dealer_seat: usize,
+        round_wind: &'static str,
+        learner_seat: usize,
+        opponent_models: [String; 4],
+        match_mode: u8,
+    },
+    Duplicate1v3 {
+        deal_idx: usize,
+        hand_seed: u64,
+        dealer_seat: usize,
+        round_wind: &'static str,
+        opponent_model: String,
+        match_mode: u8,
+    },
 }
 
 #[derive(Default)]
@@ -67,6 +102,10 @@ struct RolloutBuffer {
     opp_tenpai: Vec<u8>,
     opp_risk: Vec<u8>,
     opp_risk_mask: Vec<u8>,
+    oracle_tile_planes: Vec<u8>,
+    oracle_scalars: Vec<f32>,
+    seat_baseline: Vec<f32>,
+    match_mode: Vec<u8>,
     head_counts: [u64; 3],
     episodes: u64,
     aborted_hands: u64,
@@ -78,6 +117,10 @@ struct RolloutBuffer {
     draws: u64,
     total_win_fan: i64,
     open_meld_episodes: u64,
+    dup_sft_deals: u64,
+    dup_sft_total_delta: i64,
+    dup_pool_deals: u64,
+    dup_pool_total_delta: i64,
 }
 
 impl RolloutBuffer {
@@ -102,6 +145,10 @@ impl RolloutBuffer {
         self.opp_tenpai.append(&mut other.opp_tenpai);
         self.opp_risk.append(&mut other.opp_risk);
         self.opp_risk_mask.append(&mut other.opp_risk_mask);
+        self.oracle_tile_planes.append(&mut other.oracle_tile_planes);
+        self.oracle_scalars.append(&mut other.oracle_scalars);
+        self.seat_baseline.append(&mut other.seat_baseline);
+        self.match_mode.append(&mut other.match_mode);
         for i in 0..3 {
             self.head_counts[i] += other.head_counts[i];
         }
@@ -115,6 +162,10 @@ impl RolloutBuffer {
         self.draws += other.draws;
         self.total_win_fan += other.total_win_fan;
         self.open_meld_episodes += other.open_meld_episodes;
+        self.dup_sft_deals += other.dup_sft_deals;
+        self.dup_sft_total_delta += other.dup_sft_total_delta;
+        self.dup_pool_deals += other.dup_pool_deals;
+        self.dup_pool_total_delta += other.dup_pool_total_delta;
     }
 }
 
@@ -123,6 +174,41 @@ struct PendingStep {
     opp_tenpai: [u8; 3],
     opp_risk: [u8; 3 * TILE_KIND_COUNT],
     opp_risk_mask: [u8; 3],
+    oracle_tile_planes: [u8; ORACLE_TILE_PLANE_COUNT * TILE_KIND_COUNT],
+    oracle_scalars: [f32; ORACLE_SCALAR_COUNT],
+}
+
+struct SimulatedSeatEpisode {
+    seat: usize,
+    steps: Vec<PendingStep>,
+    delta: i64,
+    won: bool,
+    self_draw: bool,
+    dealt_in: bool,
+    is_draw: bool,
+    fan: i64,
+    has_open_meld: bool,
+}
+
+struct SimulatedHandOutcome {
+    all_deltas: [i64; 4],
+    learner_episodes: Vec<SimulatedSeatEpisode>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SeatWaitCacheKey {
+    counts: [u8; TILE_KIND_COUNT],
+    melds_len: usize,
+    flowers_len: usize,
+    ready_hand: bool,
+}
+
+#[derive(Clone)]
+struct SeatWaitCacheEntry {
+    key: SeatWaitCacheKey,
+    wait_mask: [u8; TILE_KIND_COUNT],
+    max_fan: i64,
+    is_tenpai: bool,
 }
 
 #[derive(Serialize)]
@@ -133,6 +219,8 @@ struct RolloutManifest {
     aborted_hands: u64,
     tile_plane_count: usize,
     scalar_feature_count: usize,
+    oracle_tile_plane_count: usize,
+    oracle_scalar_count: usize,
     discard_seq_len: usize,
     head_counts: [u64; 3],
     mean_score_delta: f64,
@@ -143,35 +231,61 @@ struct RolloutManifest {
     draw_rate: f64,
     avg_win_fan: f64,
     open_meld_rate: f64,
+    dup_sft_deals: u64,
+    dup_sft_mean_delta: f64,
+    dup_pool_deals: u64,
+    dup_pool_mean_delta: f64,
     elapsed_secs: f64,
     steps_per_sec: f64,
     temperature: f32,
+    opp_temperature: f32,
+    duplicate_1v3: bool,
+    gpu_infer_calls: usize,
+    gpu_infer_batches: usize,
     seed: u64,
 }
 
 fn main() -> Result<()> {
     let args = parse_args()?;
-    let pool_models = discover_pool_models(args.opponent_pool.as_deref())?;
-    let threads = args.threads.max(1).min(args.hands.max(1));
-    let started = Instant::now();
+    let pool_models = if !args.pool_gpu_ids.is_empty() {
+        args.pool_gpu_ids
+            .iter()
+            .map(|id| format!("{}{}", batch_infer::GPU_MODEL_PREFIX, id))
+            .collect()
+    } else {
+        discover_pool_models(args.opponent_pool.as_deref())?
+    };
 
-    let next_hand = Arc::new(AtomicUsize::new(0));
+    let tasks = build_rollout_tasks(&args, &pool_models);
+    let threads = args.threads.max(1).min(tasks.len().max(1));
+
+    if let Some(ref sock_path) = args.infer_socket {
+        batch_infer::connect_unix_socket(sock_path, args.infer_batch, threads)
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
+
+    let started = Instant::now();
+    let next_task = Arc::new(AtomicUsize::new(0));
+    let tasks_arc = Arc::new(tasks);
     let args_arc = Arc::new(args.clone());
-    let pool_arc = Arc::new(pool_models);
 
     let mut handles = Vec::with_capacity(threads);
-    for worker_id in 0..threads {
-        let next_hand = Arc::clone(&next_hand);
+    for _worker_id in 0..threads {
+        let next_task = Arc::clone(&next_task);
+        let tasks = Arc::clone(&tasks_arc);
         let args = Arc::clone(&args_arc);
-        let pool = Arc::clone(&pool_arc);
+        let has_gpu_sock = args.infer_socket.is_some();
         handles.push(thread::spawn(move || {
             let mut local = RolloutBuffer::default();
             loop {
-                let hand_idx = next_hand.fetch_add(1, Ordering::Relaxed);
-                if hand_idx >= args.hands {
+                let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                if idx >= tasks.len() {
                     break;
                 }
-                run_rollout_hand(hand_idx, worker_id, &args, &pool, &mut local);
+                execute_rollout_task(&tasks[idx], &args, &mut local);
+            }
+            if has_gpu_sock {
+                batch_infer::worker_finished();
             }
             local
         }));
@@ -185,8 +299,14 @@ fn main() -> Result<()> {
         total.merge(local);
     }
 
+    let (gpu_calls, gpu_batches) = if args.infer_socket.is_some() {
+        batch_infer::shutdown_and_stats()
+    } else {
+        (0, 0)
+    };
+
     let elapsed = started.elapsed().as_secs_f64().max(1e-6);
-    write_rollout_shards(&args.output_dir, &total, &args, elapsed)?;
+    write_rollout_shards(&args.output_dir, &total, &args, elapsed, gpu_calls, gpu_batches)?;
 
     let eps = total.episodes.max(1) as f64;
     let avg_score = total.total_score_delta as f64 / eps;
@@ -198,14 +318,27 @@ fn main() -> Result<()> {
         0.0
     };
     let open_rate = 100.0 * total.open_meld_episodes as f64 / eps;
+    let dup_sft_delta = if total.dup_sft_deals > 0 {
+        total.dup_sft_total_delta as f64 / (total.dup_sft_deals * 4) as f64
+    } else {
+        0.0
+    };
+    let avg_gpu_batch = if gpu_batches > 0 {
+        gpu_calls as f64 / gpu_batches as f64
+    } else {
+        0.0
+    };
     println!(
-        "ppo_rollout: hands={} episodes={} steps={} ({:.0} steps/s, {:.2}s) | avg_score={:+.2} win={:.2}% deal_in={:.2}% avg_fan={:.2} open={:.1}% heads={:?}",
+        "ppo_rollout: hands={} episodes={} steps={} ({:.0} steps/s, {:.2}s, avg_batch={:.1}) | avg_score={:+.2} dup_sft={:+.2}({}d) win={:.2}% deal_in={:.2}% avg_fan={:.2} open={:.1}% heads={:?}",
         args.hands,
         total.episodes,
         total.num_steps(),
         total.num_steps() as f64 / elapsed,
         elapsed,
+        avg_gpu_batch,
         avg_score,
+        dup_sft_delta,
+        total.dup_sft_deals,
         win_rate,
         deal_in_rate,
         avg_fan,
@@ -215,45 +348,258 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_rollout_hand(
-    hand_idx: usize,
-    _worker_id: usize,
-    args: &RolloutArgs,
-    pool_models: &[String],
-    out: &mut RolloutBuffer,
-) {
-    let hand_seed = args
-        .seed
-        .wrapping_add((hand_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let mut rng = StdRng::seed_from_u64(hand_seed ^ 0xA5A5_5A5A_1234_5678);
-    let dealer_seat = hand_idx % 4;
-    let round_wind = WINDS[(hand_idx / 4) % 4];
+fn build_rollout_tasks(args: &RolloutArgs, pool_models: &[String]) -> Vec<RolloutTask> {
+    let mut tasks = Vec::new();
+    let mut rng = StdRng::seed_from_u64(args.seed ^ 0x517C_C1B7_2722_0A95);
 
-    let bucket = (hand_idx % 100) as f32 / 100.0;
-    let mut learner_seats = [false; 4];
-    let mut seat_models: [String; 4] = std::array::from_fn(|_| args.anchor_model.clone());
-
-    if bucket < args.self_play_ratio {
-        learner_seats = [true; 4];
-        for model in &mut seat_models {
-            *model = args.learner_model.clone();
+    if !args.duplicate_1v3 {
+        for hand_idx in 0..args.hands {
+            let hand_seed = args
+                .seed
+                .wrapping_add((hand_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let dealer_seat = hand_idx % 4;
+            let round_wind = WINDS[(hand_idx / 4) % 4];
+            let bucket = (hand_idx % 100) as f32 / 100.0;
+            if bucket < args.self_play_ratio {
+                tasks.push(RolloutTask::SelfPlay {
+                    deal_idx: hand_idx,
+                    hand_seed,
+                    dealer_seat,
+                    round_wind,
+                });
+            } else if bucket < args.self_play_ratio + args.anchor_ratio || pool_models.is_empty() {
+                tasks.push(RolloutTask::Single1v3 {
+                    deal_idx: hand_idx,
+                    hand_seed,
+                    dealer_seat,
+                    round_wind,
+                    learner_seat: hand_idx % 4,
+                    opponent_models: std::array::from_fn(|_| args.anchor_model.clone()),
+                    match_mode: 1,
+                });
+            } else {
+                let learner_seat = hand_idx % 4;
+                let opponent_models = std::array::from_fn(|_| {
+                    let pick = rng.random_range(0..pool_models.len());
+                    pool_models[pick].clone()
+                });
+                tasks.push(RolloutTask::Single1v3 {
+                    deal_idx: hand_idx,
+                    hand_seed,
+                    dealer_seat,
+                    round_wind,
+                    learner_seat,
+                    opponent_models,
+                    match_mode: 2,
+                });
+            }
         }
-    } else if bucket < args.self_play_ratio + args.anchor_ratio || pool_models.is_empty() {
-        let learner_seat = hand_idx % 4;
-        learner_seats[learner_seat] = true;
-        seat_models[learner_seat] = args.learner_model.clone();
+        return tasks;
+    }
+
+    // Duplicate 1v3 mode: allocate hands across 4-seat self-play (1 hand = 4 episodes)
+    // and 4-seat duplicate 1v3 deals (4 rotations = 4 hands = 4 episodes, zero seat-luck bias).
+    let sp_hands = ((args.hands as f32) * args.self_play_ratio).round() as usize;
+    let rem_hands = args.hands.saturating_sub(sp_hands);
+    let total_dup_deals = (rem_hands / 4).max(usize::from(rem_hands > 0));
+    let non_sp_ratio = (1.0 - args.self_play_ratio).max(1e-4);
+    let anchor_frac = (args.anchor_ratio / non_sp_ratio).clamp(0.0, 1.0);
+    let anchor_deals = if pool_models.is_empty() {
+        total_dup_deals
     } else {
-        let learner_seat = hand_idx % 4;
-        learner_seats[learner_seat] = true;
-        seat_models[learner_seat] = args.learner_model.clone();
-        for seat in 0..4 {
-            if seat != learner_seat {
-                let pick = rng.random_range(0..pool_models.len());
-                seat_models[seat] = pool_models[pick].clone();
+        ((total_dup_deals as f32) * anchor_frac).round() as usize
+    };
+    let pool_deals = total_dup_deals.saturating_sub(anchor_deals);
+
+    let mut deal_idx = 0_usize;
+    for _ in 0..sp_hands {
+        let hand_seed = args
+            .seed
+            .wrapping_add((deal_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        tasks.push(RolloutTask::SelfPlay {
+            deal_idx,
+            hand_seed,
+            dealer_seat: deal_idx % 4,
+            round_wind: WINDS[(deal_idx / 4) % 4],
+        });
+        deal_idx += 1;
+    }
+    for _ in 0..anchor_deals {
+        let hand_seed = args
+            .seed
+            .wrapping_add((deal_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        tasks.push(RolloutTask::Duplicate1v3 {
+            deal_idx,
+            hand_seed,
+            dealer_seat: deal_idx % 4,
+            round_wind: WINDS[(deal_idx / 4) % 4],
+            opponent_model: args.anchor_model.clone(),
+            match_mode: 1,
+        });
+        deal_idx += 1;
+    }
+    for _ in 0..pool_deals {
+        let hand_seed = args
+            .seed
+            .wrapping_add((deal_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let pick = rng.random_range(0..pool_models.len());
+        tasks.push(RolloutTask::Duplicate1v3 {
+            deal_idx,
+            hand_seed,
+            dealer_seat: deal_idx % 4,
+            round_wind: WINDS[(deal_idx / 4) % 4],
+            opponent_model: pool_models[pick].clone(),
+            match_mode: 2,
+        });
+        deal_idx += 1;
+    }
+    tasks
+}
+
+fn execute_rollout_task(task: &RolloutTask, args: &RolloutArgs, out: &mut RolloutBuffer) {
+    match task {
+        RolloutTask::SelfPlay {
+            deal_idx,
+            hand_seed,
+            dealer_seat,
+            round_wind,
+        } => {
+            let learner_seats = [true; 4];
+            let seat_models = std::array::from_fn(|_| args.learner_model.clone());
+            let action_seed = hand_seed ^ 0xA5A5_5A5A_1234_5678 ^ (*deal_idx as u64);
+            match simulate_single_hand(
+                *hand_seed,
+                action_seed,
+                *dealer_seat,
+                round_wind,
+                learner_seats,
+                &seat_models,
+                args,
+            ) {
+                Some(outcome) => {
+                    for ep in outcome.learner_episodes {
+                        commit_episode(ep, 0.0, 0, args.min_fan, out);
+                    }
+                }
+                None => out.aborted_hands += 1,
+            }
+        }
+        RolloutTask::Single1v3 {
+            deal_idx,
+            hand_seed,
+            dealer_seat,
+            round_wind,
+            learner_seat,
+            opponent_models,
+            match_mode,
+        } => {
+            let mut learner_seats = [false; 4];
+            learner_seats[*learner_seat] = true;
+            let mut seat_models = opponent_models.clone();
+            seat_models[*learner_seat] = args.learner_model.clone();
+            let action_seed = hand_seed ^ 0xA5A5_5A5A_1234_5678 ^ (*deal_idx as u64);
+            match simulate_single_hand(
+                *hand_seed,
+                action_seed,
+                *dealer_seat,
+                round_wind,
+                learner_seats,
+                &seat_models,
+                args,
+            ) {
+                Some(outcome) => {
+                    for ep in outcome.learner_episodes {
+                        commit_episode(ep, 0.0, *match_mode, args.min_fan, out);
+                    }
+                }
+                None => out.aborted_hands += 1,
+            }
+        }
+        RolloutTask::Duplicate1v3 {
+            deal_idx,
+            hand_seed,
+            dealer_seat,
+            round_wind,
+            opponent_model,
+            match_mode,
+        } => {
+            let mut rotation_outcomes: [Option<SimulatedHandOutcome>; 4] = [None, None, None, None];
+            for rot in 0..4 {
+                let mut learner_seats = [false; 4];
+                learner_seats[rot] = true;
+                let mut seat_models = std::array::from_fn(|_| opponent_model.clone());
+                seat_models[rot] = args.learner_model.clone();
+                // Independent action RNG per rotation so counterfactual seat baseline
+                // from rotations r' != r is strictly independent of learner actions in r.
+                let action_seed = hand_seed
+                    ^ ((rot as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03))
+                    ^ (*deal_idx as u64);
+                rotation_outcomes[rot] = simulate_single_hand(
+                    *hand_seed,
+                    action_seed,
+                    *dealer_seat,
+                    round_wind,
+                    learner_seats,
+                    &seat_models,
+                    args,
+                );
+            }
+
+            if rotation_outcomes.iter().any(|o| o.is_none()) {
+                for o in &rotation_outcomes {
+                    if o.is_none() {
+                        out.aborted_hands += 1;
+                    }
+                }
+                return;
+            }
+
+            // Compute exact action-independent counterfactual seat baseline for each rotation:
+            // baseline(rot) = mean_{r' != rot} opponent_delta(r', seat=rot) / 100.0
+            let all_deltas: [[i64; 4]; 4] = std::array::from_fn(|r| {
+                rotation_outcomes[r]
+                    .as_ref()
+                    .map(|o| o.all_deltas)
+                    .unwrap_or([0; 4])
+            });
+
+            let mut deal_learner_delta_sum = 0_i64;
+            for rot in 0..4 {
+                let mut opp_sum = 0_i64;
+                for other_rot in 0..4 {
+                    if other_rot != rot {
+                        opp_sum += all_deltas[other_rot][rot];
+                    }
+                }
+                let seat_baseline = ((opp_sum as f32 / 3.0) / 100.0).clamp(-3.0, 3.0);
+                if let Some(outcome) = rotation_outcomes[rot].take() {
+                    for ep in outcome.learner_episodes {
+                        deal_learner_delta_sum += ep.delta;
+                        commit_episode(ep, seat_baseline, *match_mode, args.min_fan, out);
+                    }
+                }
+            }
+            if *match_mode == 1 {
+                out.dup_sft_deals += 1;
+                out.dup_sft_total_delta += deal_learner_delta_sum;
+            } else if *match_mode == 2 {
+                out.dup_pool_deals += 1;
+                out.dup_pool_total_delta += deal_learner_delta_sum;
             }
         }
     }
+}
 
+fn simulate_single_hand(
+    hand_seed: u64,
+    action_seed: u64,
+    dealer_seat: usize,
+    round_wind: &str,
+    learner_seats: [bool; 4],
+    seat_models: &[String; 4],
+    args: &RolloutArgs,
+) -> Option<SimulatedHandOutcome> {
+    let mut rng = StdRng::seed_from_u64(action_seed);
     let seat_policies: [BotPolicyConfig; 4] = std::array::from_fn(|seat| {
         let mut cfg = BotPolicyConfig::default_with_model(
             if learner_seats[seat] {
@@ -266,6 +612,9 @@ fn run_rollout_hand(
         if learner_seats[seat] {
             cfg.sample_actions = true;
             cfg.temperature = args.temperature;
+        } else if args.opp_temperature > 0.0 {
+            cfg.sample_actions = true;
+            cfg.temperature = args.opp_temperature;
         } else {
             cfg.sample_actions = false;
             cfg.temperature = 1.0;
@@ -275,10 +624,10 @@ fn run_rollout_hand(
 
     let mut room = build_bot_room(args.min_fan);
     if start_single_round_in_room_state(&mut room, dealer_seat, round_wind, hand_seed).is_err() {
-        out.aborted_hands += 1;
-        return;
+        return None;
     }
 
+    let mut wait_cache: [Option<SeatWaitCacheEntry>; 4] = [None, None, None, None];
     let mut pending_by_seat: [Vec<PendingStep>; 4] = std::array::from_fn(|_| Vec::new());
     let mut actions_taken = 0_usize;
 
@@ -290,16 +639,22 @@ fn run_rollout_hand(
         };
 
         if !traces.is_empty() {
-            let actor_seat = traces[0].seat_index;
-            let (opp_tenpai, opp_risk, opp_risk_mask) =
-                compute_opponent_targets_for_room(&room, actor_seat, args.min_fan);
             for trace in traces {
                 let seat = trace.seat_index;
+                let (opp_tenpai, opp_risk, opp_risk_mask, oracle_tile_planes, oracle_scalars) =
+                    compute_oracle_and_opponent_targets_for_room(
+                        &room,
+                        &mut wait_cache,
+                        seat,
+                        args.min_fan,
+                    );
                 pending_by_seat[seat].push(PendingStep {
                     trace,
                     opp_tenpai,
                     opp_risk,
                     opp_risk_mask,
+                    oracle_tile_planes,
+                    oracle_scalars,
                 });
             }
         }
@@ -315,19 +670,22 @@ fn run_rollout_hand(
         }
     }
 
-    let Some(round) = room.round_state.as_ref() else {
-        out.aborted_hands += 1;
-        return;
-    };
-    let Some(settlement) = round.settlement.as_ref() else {
-        out.aborted_hands += 1;
-        return;
-    };
-
+    let round = room.round_state.as_ref()?;
+    let settlement = round.settlement.as_ref()?;
     let winning_seats = settlement.winning_seats();
     let is_draw = settlement.win_type == "draw";
-    let max_fan_log = 89.0_f32.ln();
 
+    let mut all_deltas = [0_i64; 4];
+    for seat in 0..4 {
+        all_deltas[seat] = settlement
+            .score_delta
+            .total_delta_by_seat
+            .get(&seat)
+            .copied()
+            .unwrap_or(0);
+    }
+
+    let mut learner_episodes = Vec::new();
     for seat in 0..4 {
         if !learner_seats[seat] {
             continue;
@@ -336,13 +694,7 @@ fn run_rollout_hand(
         if steps.is_empty() {
             continue;
         }
-
-        let delta = settlement
-            .score_delta
-            .total_delta_by_seat
-            .get(&seat)
-            .copied()
-            .unwrap_or(0);
+        let delta = all_deltas[seat];
         let won = !is_draw && winning_seats.contains(&seat);
         let fan = if won {
             settlement
@@ -362,95 +714,138 @@ fn run_rollout_hand(
             .get(seat)
             .is_some_and(|player| !player.melds.is_empty());
 
-        out.episodes += 1;
-        out.total_score_delta += delta;
-        if has_open_meld {
-            out.open_meld_episodes += 1;
-        }
-        if is_draw {
-            out.draws += 1;
-        } else if won {
-            out.wins += 1;
-            out.total_win_fan += fan;
-            if settlement.win_type == "self_draw" {
-                out.self_draw_wins += 1;
-            } else {
-                out.discard_wins += 1;
-            }
-        }
-        if dealt_in {
-            out.deal_ins += 1;
-        }
+        learner_episodes.push(SimulatedSeatEpisode {
+            seat,
+            steps,
+            delta,
+            won,
+            self_draw: won && settlement.win_type == "self_draw",
+            dealt_in,
+            is_draw,
+            fan,
+            has_open_meld,
+        });
+    }
 
-        let terminal_reward = (delta as f32 / 100.0).clamp(-3.0, 3.0);
-        let outcome_val = (delta as f32 / 100.0).clamp(-2.5, 2.5);
-        let outcome_fan = ((1.0 + fan as f32).ln() / max_fan_log).clamp(0.0, 1.0);
-        let outcome_qfan = if won && fan >= args.min_fan { 1.0 } else { 0.0 };
+    Some(SimulatedHandOutcome {
+        all_deltas,
+        learner_episodes,
+    })
+}
 
-        let n = steps.len();
-        for (i, step) in steps.into_iter().enumerate() {
-            let is_last = i + 1 == n;
-            let t = step.trace;
-            if t.tile_planes_u8.len() != TILE_PLANE_COUNT_V3 * TILE_KIND_COUNT
-                || t.scalar_features.len() != SCALAR_FEATURE_COUNT_V3
-            {
-                continue;
-            }
-            out.tile_planes.extend_from_slice(&t.tile_planes_u8);
-            out.scalar_features.extend_from_slice(&t.scalar_features);
-            out.discard_seq.extend_from_slice(&t.discard_seq_compact);
-            out.legal_mask.extend_from_slice(&t.legal_mask);
-            out.head_type.push(t.head_type);
-            if (t.head_type as usize) < 3 {
-                out.head_counts[t.head_type as usize] += 1;
-            }
-            out.action_idx.push(t.action_idx);
-            out.old_log_prob.push(t.old_log_prob);
-            out.value_pred.push(t.value_pred);
-            out.reward.push(if is_last { terminal_reward } else { 0.0 });
-            out.done.push(u8::from(is_last));
-            out.outcome_value.push(outcome_val);
-            out.outcome_fan.push(outcome_fan);
-            out.outcome_qfan.push(outcome_qfan);
-            out.opp_tenpai.extend_from_slice(&step.opp_tenpai);
-            out.opp_risk.extend_from_slice(&step.opp_risk);
-            out.opp_risk_mask.extend_from_slice(&step.opp_risk_mask);
+fn commit_episode(
+    ep: SimulatedSeatEpisode,
+    seat_baseline: f32,
+    match_mode: u8,
+    min_fan: i64,
+    out: &mut RolloutBuffer,
+) {
+    let _seat = ep.seat;
+    let max_fan_log = 89.0_f32.ln();
+
+    out.episodes += 1;
+    out.total_score_delta += ep.delta;
+    if ep.has_open_meld {
+        out.open_meld_episodes += 1;
+    }
+    if ep.is_draw {
+        out.draws += 1;
+    } else if ep.won {
+        out.wins += 1;
+        out.total_win_fan += ep.fan;
+        if ep.self_draw {
+            out.self_draw_wins += 1;
+        } else {
+            out.discard_wins += 1;
         }
+    }
+    if ep.dealt_in {
+        out.deal_ins += 1;
+    }
+
+    let terminal_reward = (ep.delta as f32 / 100.0).clamp(-3.0, 3.0);
+    let outcome_val = (ep.delta as f32 / 100.0).clamp(-2.5, 2.5);
+    let outcome_fan = ((1.0 + ep.fan as f32).ln() / max_fan_log).clamp(0.0, 1.0);
+    let outcome_qfan = if ep.won && ep.fan >= min_fan { 1.0 } else { 0.0 };
+
+    let n = ep.steps.len();
+    for (i, step) in ep.steps.into_iter().enumerate() {
+        let is_last = i + 1 == n;
+        let t = step.trace;
+        if t.tile_planes_u8.len() != TILE_PLANE_COUNT_V3 * TILE_KIND_COUNT
+            || t.scalar_features.len() != SCALAR_FEATURE_COUNT_V3
+        {
+            continue;
+        }
+        out.tile_planes.extend_from_slice(&t.tile_planes_u8);
+        out.scalar_features.extend_from_slice(&t.scalar_features);
+        out.discard_seq.extend_from_slice(&t.discard_seq_compact);
+        out.legal_mask.extend_from_slice(&t.legal_mask);
+        out.head_type.push(t.head_type);
+        if (t.head_type as usize) < 3 {
+            out.head_counts[t.head_type as usize] += 1;
+        }
+        out.action_idx.push(t.action_idx);
+        out.old_log_prob.push(t.old_log_prob);
+        out.value_pred.push(t.value_pred);
+        out.reward.push(if is_last { terminal_reward } else { 0.0 });
+        out.done.push(u8::from(is_last));
+        out.outcome_value.push(outcome_val);
+        out.outcome_fan.push(outcome_fan);
+        out.outcome_qfan.push(outcome_qfan);
+        out.opp_tenpai.extend_from_slice(&step.opp_tenpai);
+        out.opp_risk.extend_from_slice(&step.opp_risk);
+        out.opp_risk_mask.extend_from_slice(&step.opp_risk_mask);
+        out.oracle_tile_planes
+            .extend_from_slice(&step.oracle_tile_planes);
+        out.oracle_scalars.extend_from_slice(&step.oracle_scalars);
+        out.seat_baseline.push(seat_baseline);
+        out.match_mode.push(match_mode);
     }
 }
 
-fn compute_opponent_targets_for_room(
+fn evaluate_seat_waits_cached(
     room: &RoomState,
-    seat_index: usize,
+    wait_cache: &mut [Option<SeatWaitCacheEntry>; 4],
+    target_seat: usize,
+    discarder_seat: usize,
     min_fan: i64,
-) -> ([u8; 3], [u8; 3 * TILE_KIND_COUNT], [u8; 3]) {
-    let mut opp_tenpai = [0_u8; 3];
-    let mut opp_risk = [0_u8; 3 * TILE_KIND_COUNT];
-    let mut opp_risk_mask = [0_u8; 3];
-
+    visible_tiles_lazy: &mut Option<Vec<String>>,
+) -> ([u8; TILE_KIND_COUNT], [u8; TILE_KIND_COUNT], i64, bool) {
+    let mut counts = [0_u8; TILE_KIND_COUNT];
     let Some(round) = room.round_state.as_ref() else {
-        return (opp_tenpai, opp_risk, opp_risk_mask);
+        return (counts, [0_u8; TILE_KIND_COUNT], 0, false);
     };
-    let mut visible_tiles_lazy: Option<Vec<String>> = None;
-
-    for offset in 1..=3 {
-        let opp_seat = (seat_index + offset) % 4;
-        let Some(player) = round.players.get(opp_seat) else {
-            continue;
-        };
-        let mut counts = [0_u8; TILE_KIND_COUNT];
-        for tile in &player.concealed_tiles {
-            if tile.kind != "flower" {
-                if let Some(idx) = tile_index_local(&tile.tile_key) {
-                    counts[idx] = counts[idx].saturating_add(1);
-                }
+    let Some(player) = round.players.get(target_seat) else {
+        return (counts, [0_u8; TILE_KIND_COUNT], 0, false);
+    };
+    for tile in &player.concealed_tiles {
+        if tile.kind != "flower" {
+            if let Some(idx) = tile_index_local(&tile.tile_key) {
+                counts[idx] = counts[idx].saturating_add(1);
             }
         }
-        let shape_waits = winning_tile_indices_from_counts(&counts, player.melds.len());
-        if shape_waits.is_empty() {
-            continue;
-        }
+    }
 
+    // Only 13-tile (or 1/4/7/10-tile) ready shapes can wait on a single winning tile.
+    let key = SeatWaitCacheKey {
+        counts,
+        melds_len: player.melds.len(),
+        flowers_len: player.flowers.len(),
+        ready_hand: player.is_ready_hand,
+    };
+    if let Some(cached) = wait_cache[target_seat].as_ref() {
+        if cached.key == key {
+            return (counts, cached.wait_mask, cached.max_fan, cached.is_tenpai);
+        }
+    }
+
+    let mut wait_mask = [0_u8; TILE_KIND_COUNT];
+    let mut max_fan = 0_i64;
+    let mut is_tenpai = false;
+
+    let shape_waits = winning_tile_indices_from_counts(&counts, player.melds.len());
+    if !shape_waits.is_empty() {
         let concealed_tile_keys: Vec<String> = player
             .concealed_tiles
             .iter()
@@ -462,7 +857,7 @@ fn compute_opponent_targets_for_room(
         for meld in &player.melds {
             let is_open = if meld.len() == 4 && meld.iter().all(|k| k == &meld[0]) {
                 !round.score_trackers.kong_entries.iter().rev().any(|e| {
-                    e.actor_seat == opp_seat
+                    e.actor_seat == target_seat
                         && e.tile_key.as_deref() == Some(meld[0].as_str())
                         && e.kong_type == "concealed_kong"
                 })
@@ -475,7 +870,7 @@ fn compute_opponent_targets_for_room(
             }
         }
         let meld_flat: Vec<String> = player.melds.iter().flatten().cloned().collect();
-        let seat_wind = WINDS[(opp_seat + 4 - round.dealer_seat) % 4];
+        let seat_wind = WINDS[(target_seat + 4 - round.dealer_seat) % 4];
         let visible_tiles = visible_tiles_lazy.get_or_insert_with(|| {
             let mut v = Vec::new();
             for p in &round.players {
@@ -495,8 +890,6 @@ fn compute_opponent_targets_for_room(
             v
         });
 
-        let slot = offset - 1;
-        let mut any_qualifying = false;
         for &tile_idx in &shape_waits {
             let tile_key = TILE_KEYS[tile_idx];
             let mut simulated = Vec::with_capacity(concealed_tile_keys.len() + 1);
@@ -521,8 +914,8 @@ fn compute_opponent_targets_for_room(
             all_tiles.extend(meld_flat.iter().cloned());
             let input = EvaluationInput {
                 win_type: "discard".to_string(),
-                winner_seat: Some(opp_seat),
-                discarder_seat: Some(seat_index),
+                winner_seat: Some(target_seat),
+                discarder_seat: Some(discarder_seat),
                 ready_hand_declared: player.is_ready_hand,
                 flower_count: player.flowers.len(),
                 seat_count: 4,
@@ -538,17 +931,135 @@ fn compute_opponent_targets_for_room(
                 winning_tile: Some(tile_key.to_string()),
                 decompositions,
             };
-            if evaluate_fans_uncached(input, min_fan).minimum_qualifying_fan_total >= min_fan {
-                opp_risk[slot * TILE_KIND_COUNT + tile_idx] = 1;
-                any_qualifying = true;
+            let eval = evaluate_fans_uncached(input, min_fan);
+            if eval.minimum_qualifying_fan_total >= min_fan {
+                wait_mask[tile_idx] = 1;
+                max_fan = max_fan.max(eval.fan_total);
+                is_tenpai = true;
             }
         }
-        if any_qualifying {
-            opp_tenpai[slot] = 1;
-            opp_risk_mask[slot] = 1;
+    }
+
+    wait_cache[target_seat] = Some(SeatWaitCacheEntry {
+        key,
+        wait_mask,
+        max_fan,
+        is_tenpai,
+    });
+    (counts, wait_mask, max_fan, is_tenpai)
+}
+
+fn compute_oracle_and_opponent_targets_for_room(
+    room: &RoomState,
+    wait_cache: &mut [Option<SeatWaitCacheEntry>; 4],
+    seat_index: usize,
+    min_fan: i64,
+) -> (
+    [u8; 3],
+    [u8; 3 * TILE_KIND_COUNT],
+    [u8; 3],
+    [u8; ORACLE_TILE_PLANE_COUNT * TILE_KIND_COUNT],
+    [f32; ORACLE_SCALAR_COUNT],
+) {
+    let mut opp_tenpai = [0_u8; 3];
+    let mut opp_risk = [0_u8; 3 * TILE_KIND_COUNT];
+    let mut opp_risk_mask = [0_u8; 3];
+    let mut oracle_planes = [0_u8; ORACLE_TILE_PLANE_COUNT * TILE_KIND_COUNT];
+    let mut oracle_scalars = [0.0_f32; ORACLE_SCALAR_COUNT];
+
+    let Some(round) = room.round_state.as_ref() else {
+        return (
+            opp_tenpai,
+            opp_risk,
+            opp_risk_mask,
+            oracle_planes,
+            oracle_scalars,
+        );
+    };
+
+    // Plane 3: exact remaining live wall counts (0..4)
+    let mut live_wall = [0_u8; TILE_KIND_COUNT];
+    if round.wall.head_index <= round.wall.tail_index && round.wall.tail_index < round.wall.tiles.len()
+    {
+        for tile in &round.wall.tiles[round.wall.head_index..=round.wall.tail_index] {
+            if tile.kind != "flower" {
+                if let Some(idx) = tile_index_local(&tile.tile_key) {
+                    live_wall[idx] = live_wall[idx].saturating_add(1).min(4);
+                }
+            }
         }
     }
-    (opp_tenpai, opp_risk, opp_risk_mask)
+    oracle_planes[3 * TILE_KIND_COUNT..4 * TILE_KIND_COUNT].copy_from_slice(&live_wall);
+
+    let max_fan_log = 89.0_f32.ln();
+    let mut visible_tiles_lazy: Option<Vec<String>> = None;
+
+    for offset in 1..=3 {
+        let opp_seat = (seat_index + offset) % 4;
+        let slot = offset - 1;
+        let (counts, wait_mask, max_fan, is_tenpai) = evaluate_seat_waits_cached(
+            room,
+            wait_cache,
+            opp_seat,
+            seat_index,
+            min_fan,
+            &mut visible_tiles_lazy,
+        );
+        // Planes 0..3: opponents' exact concealed hands (0..4)
+        oracle_planes[slot * TILE_KIND_COUNT..(slot + 1) * TILE_KIND_COUNT]
+            .copy_from_slice(&counts);
+        if is_tenpai {
+            opp_tenpai[slot] = 1;
+            opp_risk_mask[slot] = 1;
+            opp_risk[slot * TILE_KIND_COUNT..(slot + 1) * TILE_KIND_COUNT]
+                .copy_from_slice(&wait_mask);
+            // Planes 4..7: opponents' exact 8-fan waits (0 or 4 so /4.0 -> 0.0 or 1.0)
+            let dst = &mut oracle_planes[(4 + slot) * TILE_KIND_COUNT..(5 + slot) * TILE_KIND_COUNT];
+            let mut live_wait_sum = 0_u32;
+            for t in 0..TILE_KIND_COUNT {
+                if wait_mask[t] != 0 {
+                    dst[t] = 4;
+                    live_wait_sum += live_wall[t] as u32;
+                }
+            }
+            oracle_scalars[slot] = 1.0;
+            oracle_scalars[3 + slot] = (live_wait_sum as f32 / 16.0).clamp(0.0, 1.0);
+            oracle_scalars[6 + slot] =
+                ((1.0 + max_fan.max(0) as f32).ln() / max_fan_log).clamp(0.0, 1.0);
+        }
+    }
+
+    // Self 8-fan wait info (Plane 7 + scalars 9..12)
+    let (_self_counts, self_waits, self_max_fan, self_tenpai) = evaluate_seat_waits_cached(
+        room,
+        wait_cache,
+        seat_index,
+        (seat_index + 3) % 4,
+        min_fan,
+        &mut visible_tiles_lazy,
+    );
+    if self_tenpai {
+        let dst = &mut oracle_planes[7 * TILE_KIND_COUNT..8 * TILE_KIND_COUNT];
+        let mut live_wait_sum = 0_u32;
+        for t in 0..TILE_KIND_COUNT {
+            if self_waits[t] != 0 {
+                dst[t] = 4;
+                live_wait_sum += live_wall[t] as u32;
+            }
+        }
+        oracle_scalars[9] = 1.0;
+        oracle_scalars[10] = (live_wait_sum as f32 / 16.0).clamp(0.0, 1.0);
+        oracle_scalars[11] =
+            ((1.0 + self_max_fan.max(0) as f32).ln() / max_fan_log).clamp(0.0, 1.0);
+    }
+
+    (
+        opp_tenpai,
+        opp_risk,
+        opp_risk_mask,
+        oracle_planes,
+        oracle_scalars,
+    )
 }
 
 fn tile_index_local(tile_key: &str) -> Option<usize> {
@@ -606,6 +1117,8 @@ fn write_rollout_shards(
     buf: &RolloutBuffer,
     args: &RolloutArgs,
     elapsed: f64,
+    gpu_infer_calls: usize,
+    gpu_infer_batches: usize,
 ) -> Result<()> {
     fs::create_dir_all(output_dir)?;
     write_u8_file(&output_dir.join("tile_planes.bin"), &buf.tile_planes)?;
@@ -624,6 +1137,13 @@ fn write_rollout_shards(
     write_u8_file(&output_dir.join("opp_tenpai.bin"), &buf.opp_tenpai)?;
     write_u8_file(&output_dir.join("opp_risk.bin"), &buf.opp_risk)?;
     write_u8_file(&output_dir.join("opp_risk_mask.bin"), &buf.opp_risk_mask)?;
+    write_u8_file(
+        &output_dir.join("oracle_tile_planes.bin"),
+        &buf.oracle_tile_planes,
+    )?;
+    write_f32_file(&output_dir.join("oracle_scalars.bin"), &buf.oracle_scalars)?;
+    write_f32_file(&output_dir.join("seat_baseline.bin"), &buf.seat_baseline)?;
+    write_u8_file(&output_dir.join("match_mode.bin"), &buf.match_mode)?;
 
     let eps = buf.episodes.max(1) as f64;
     let manifest = RolloutManifest {
@@ -633,6 +1153,8 @@ fn write_rollout_shards(
         aborted_hands: buf.aborted_hands,
         tile_plane_count: TILE_PLANE_COUNT_V3,
         scalar_feature_count: SCALAR_FEATURE_COUNT_V3,
+        oracle_tile_plane_count: ORACLE_TILE_PLANE_COUNT,
+        oracle_scalar_count: ORACLE_SCALAR_COUNT,
         discard_seq_len: 32,
         head_counts: buf.head_counts,
         mean_score_delta: buf.total_score_delta as f64 / eps,
@@ -647,9 +1169,25 @@ fn write_rollout_shards(
             0.0
         },
         open_meld_rate: buf.open_meld_episodes as f64 / eps,
+        dup_sft_deals: buf.dup_sft_deals,
+        dup_sft_mean_delta: if buf.dup_sft_deals > 0 {
+            buf.dup_sft_total_delta as f64 / (buf.dup_sft_deals * 4) as f64
+        } else {
+            0.0
+        },
+        dup_pool_deals: buf.dup_pool_deals,
+        dup_pool_mean_delta: if buf.dup_pool_deals > 0 {
+            buf.dup_pool_total_delta as f64 / (buf.dup_pool_deals * 4) as f64
+        } else {
+            0.0
+        },
         elapsed_secs: elapsed,
         steps_per_sec: buf.num_steps() as f64 / elapsed,
         temperature: args.temperature,
+        opp_temperature: args.opp_temperature,
+        duplicate_1v3: args.duplicate_1v3,
+        gpu_infer_calls,
+        gpu_infer_batches,
         seed: args.seed,
     };
     fs::write(
@@ -681,6 +1219,9 @@ fn parse_args() -> Result<RolloutArgs> {
     let mut learner_model = String::from("backend/assets/sft/sft.onnx");
     let mut anchor_model = String::from("backend/assets/sft/sft.onnx");
     let mut opponent_pool: Option<PathBuf> = None;
+    let mut pool_gpu_ids: Vec<u32> = Vec::new();
+    let mut infer_socket: Option<PathBuf> = None;
+    let mut infer_batch = 64_usize;
     let mut output_dir = PathBuf::from("/tmp/ppo_rollout");
     let mut hands = 256_usize;
     let mut seed = 1_u64;
@@ -689,8 +1230,10 @@ fn parse_args() -> Result<RolloutArgs> {
         .map(|n| n.get())
         .unwrap_or(4);
     let mut temperature = 1.0_f32;
+    let mut opp_temperature = 0.0_f32;
     let mut self_play_ratio = 0.50_f32;
     let mut anchor_ratio = 0.30_f32;
+    let mut duplicate_1v3 = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -700,16 +1243,32 @@ fn parse_args() -> Result<RolloutArgs> {
             "--opponent-pool" => {
                 opponent_pool = Some(PathBuf::from(next_arg(&mut args, "--opponent-pool")?))
             }
+            "--pool-gpu-ids" => {
+                let raw = next_arg(&mut args, "--pool-gpu-ids")?;
+                pool_gpu_ids = raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().parse::<u32>())
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+            }
+            "--infer-socket" => {
+                infer_socket = Some(PathBuf::from(next_arg(&mut args, "--infer-socket")?))
+            }
+            "--infer-batch" => infer_batch = next_arg(&mut args, "--infer-batch")?.parse()?,
             "--output-dir" => output_dir = PathBuf::from(next_arg(&mut args, "--output-dir")?),
             "--hands" => hands = next_arg(&mut args, "--hands")?.parse()?,
             "--seed" => seed = next_arg(&mut args, "--seed")?.parse()?,
             "--min-fan" => min_fan = next_arg(&mut args, "--min-fan")?.parse()?,
             "--threads" => threads = next_arg(&mut args, "--threads")?.parse()?,
             "--temperature" => temperature = next_arg(&mut args, "--temperature")?.parse()?,
+            "--opp-temperature" => {
+                opp_temperature = next_arg(&mut args, "--opp-temperature")?.parse()?
+            }
             "--self-play-ratio" => {
                 self_play_ratio = next_arg(&mut args, "--self-play-ratio")?.parse()?
             }
             "--anchor-ratio" => anchor_ratio = next_arg(&mut args, "--anchor-ratio")?.parse()?,
+            "--duplicate-1v3" => duplicate_1v3 = true,
             other => bail!("unknown argument: {other}"),
         }
     }
@@ -718,14 +1277,19 @@ fn parse_args() -> Result<RolloutArgs> {
         learner_model,
         anchor_model,
         opponent_pool,
+        pool_gpu_ids,
+        infer_socket,
+        infer_batch,
         output_dir,
         hands,
         seed,
         min_fan,
         threads,
         temperature,
+        opp_temperature,
         self_play_ratio,
         anchor_ratio,
+        duplicate_1v3,
     })
 }
 
