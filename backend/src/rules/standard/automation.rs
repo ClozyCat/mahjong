@@ -52,6 +52,133 @@ pub fn next_bot_action_in_room_state_with_policy_resolver(
     ))
 }
 
+pub fn next_bot_action_with_ppo_trace(
+    state: &RoomState,
+    policy_for_seat: BotPolicyResolver<'_>,
+    learner_seats: [bool; 4],
+    rng: &mut rand::rngs::StdRng,
+) -> Result<Option<(BotAction, Vec<crate::bot::policy::PpoTraceStep>)>, String> {
+    if state.phase != "playing" {
+        return Ok(None);
+    }
+    let Some(pending_timeout) = state.pending_timeout.as_ref() else {
+        return Ok(None);
+    };
+    let Some(round) = state.round_state.as_ref() else {
+        return Ok(None);
+    };
+    match pending_timeout.kind.as_str() {
+        "active_turn" => {
+            let seat_index = round.current_actor;
+            if !learner_seats.get(seat_index).copied().unwrap_or(false)
+                || player_is_ready_hand(state, seat_index)
+                || !seat_is_bot(state, seat_index)
+            {
+                return Ok(next_bot_action_for_state_with_policy_resolver(
+                    state,
+                    policy_for_seat,
+                )
+                .map(|action| (action, Vec::new())));
+            }
+            let cache = RoomScoringCache::from_state(state);
+            let policy_config = policy_for_seat(seat_index);
+            if can_declare_self_draw_hu_with_cache_for_state(state, &cache, seat_index)
+                && hu_meets_bot_minimum_fan_for_state(state, seat_index, "self_draw")
+            {
+                return Ok(Some((
+                    BotAction {
+                        seat_index,
+                        action_type: "hu".to_string(),
+                        tile_ids: Vec::new(),
+                    },
+                    Vec::new(),
+                )));
+            }
+            if let Some(tile_id) = player_first_flower_tile_id_from_cache(&cache, seat_index) {
+                return Ok(Some((
+                    BotAction {
+                        seat_index,
+                        action_type: "flower".to_string(),
+                        tile_ids: vec![tile_id],
+                    },
+                    Vec::new(),
+                )));
+            }
+            if let Some(bot_context) = build_active_turn_bot_context(state, &cache, seat_index, false)
+            {
+                if let Some(result) =
+                    bot::policy::choose_active_turn_for_ppo(&bot_context, &policy_config, rng)
+                {
+                    return Ok(Some(result));
+                }
+            }
+            Ok(
+                next_bot_action_for_state_with_policy_resolver(state, policy_for_seat)
+                    .map(|action| (action, Vec::new())),
+            )
+        }
+        "claim_window" => match round.pending_action.as_ref() {
+            Some(PendingAction::ClaimWindow(claim)) => {
+                let Some(seat_index) =
+                    pending_action_response_seat(&PendingAction::ClaimWindow(claim.clone()))
+                        .filter(|seat| seat_is_bot(state, *seat))
+                else {
+                    return Ok(None);
+                };
+                if !learner_seats.get(seat_index).copied().unwrap_or(false) {
+                    return Ok(next_bot_action_for_state_with_policy_resolver(
+                        state,
+                        policy_for_seat,
+                    )
+                    .map(|action| (action, Vec::new())));
+                }
+                let hu_offered = claim_window_offers_action(claim, seat_index, "hu");
+                let hu_allowed = hu_offered
+                    && hu_meets_bot_minimum_fan_for_state(state, seat_index, "discard");
+                if hu_allowed {
+                    return Ok(Some((
+                        BotAction {
+                            seat_index,
+                            action_type: "hu".to_string(),
+                            tile_ids: Vec::new(),
+                        },
+                        Vec::new(),
+                    )));
+                }
+                let cache = RoomScoringCache::from_state(state);
+                let policy_config = policy_for_seat(seat_index);
+                let claim_options = claim_options_for_seat(&cache, claim, seat_index, false);
+                if let Some(bot_context) = build_bot_context_view(
+                    &cache,
+                    state,
+                    seat_index,
+                    claim_options,
+                    Vec::new(),
+                    HashSet::new(),
+                ) {
+                    if let Some(result) =
+                        bot::policy::choose_claim_for_ppo(&bot_context, &policy_config, rng)
+                    {
+                        return Ok(Some(result));
+                    }
+                }
+                Ok(
+                    next_bot_action_for_state_with_policy_resolver(state, policy_for_seat)
+                        .map(|action| (action, Vec::new())),
+                )
+            }
+            _ => Ok(
+                next_bot_action_for_state_with_policy_resolver(state, policy_for_seat)
+                    .map(|action| (action, Vec::new())),
+            ),
+        },
+        _ => Ok(
+            next_bot_action_for_state_with_policy_resolver(state, policy_for_seat)
+                .map(|action| (action, Vec::new())),
+        ),
+    }
+}
+
 pub fn try_process_due_timeout_in_room_state(
     room: &mut RoomState,
 ) -> Result<Option<Vec<Value>>, String> {

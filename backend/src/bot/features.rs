@@ -97,6 +97,7 @@ pub(crate) fn tile_plane_count_v3() -> usize {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn scalar_feature_count_v3() -> usize {
     SCALAR_FEATURE_COUNT_V3
 }

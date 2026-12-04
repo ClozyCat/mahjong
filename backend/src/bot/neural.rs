@@ -776,8 +776,9 @@ mod tests {
         if !local_model_manifest_is_sequence_aware(&model_path) {
             return;
         }
+        let version = detect_feature_version_from_manifest(&model_path);
         let scores = OrtNeuralSession::new(model_path)
-            .run(encode_bot_context_v2(&base_context()))
+            .run(encode_bot_context_for_version(&base_context(), version))
             .expect("local ONNX model should run");
 
         assert_eq!(scores.discard_logits.len(), TILE_KIND_COUNT);

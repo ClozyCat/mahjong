@@ -1,7 +1,9 @@
 use super::context::*;
-use super::features::BotFeaturesV2;
+use super::features::{
+    BotFeaturesV2, FeatureVersion, discard_event_feature_count_v2, discard_sequence_length_v2,
+};
 use super::neural::{NeuralDecisionScores, RankedClaimScore, RankedTileScore};
-use crate::bot::action_space::CLAIM_ACTION_COUNT;
+use crate::bot::action_space::{CLAIM_ACTION_COUNT, SELF_KONG_ACTION_COUNT};
 use rand::{Rng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -463,6 +465,300 @@ fn choose_random_action(actions: Vec<BotAction>, rng: Option<&mut StdRng>) -> Op
         rand::rng().random_range(0..actions.len())
     };
     actions.into_iter().nth(index)
+}
+
+#[derive(Clone, Debug)]
+pub struct PpoTraceStep {
+    pub seat_index: usize,
+    /// 0 = discard (34), 1 = claim (7), 2 = self_kong (3)
+    pub head_type: u8,
+    pub tile_planes_u8: Vec<u8>,
+    pub scalar_features: Vec<f32>,
+    pub discard_seq_compact: [u8; 96],
+    pub legal_mask: [u8; TILE_KIND_COUNT],
+    pub action_idx: u8,
+    pub old_log_prob: f32,
+    pub value_pred: f32,
+}
+
+fn compact_discard_sequence_from_features(features: &BotFeaturesV2) -> [u8; 96] {
+    let seq_len = discard_sequence_length_v2();
+    let event_dim = discard_event_feature_count_v2();
+    let mut out = [0_u8; 96];
+    for slot in 0..seq_len.min(32) {
+        let base = slot * event_dim;
+        if base + event_dim > features.discard_sequence.len() {
+            break;
+        }
+        let slice = &features.discard_sequence[base..base + event_dim];
+        let mut tile_code = 0_u8;
+        for t in 0..TILE_KIND_COUNT {
+            if slice[t] > 0.5 {
+                tile_code = (t + 1) as u8;
+                break;
+            }
+        }
+        let mut seat_code = 0_u8;
+        for s in 0..4 {
+            if slice[TILE_KIND_COUNT + s] > 0.5 {
+                seat_code = (s + 1) as u8;
+                break;
+            }
+        }
+        let latest = if slice[39] > 0.5 { 1_u8 } else { 0_u8 };
+        out[slot * 3] = tile_code;
+        out[slot * 3 + 1] = seat_code;
+        out[slot * 3 + 2] = latest;
+    }
+    out
+}
+
+fn quantize_tile_planes_u8(tile_planes: &[f32]) -> Vec<u8> {
+    tile_planes
+        .iter()
+        .map(|&v| (v * 4.0).round().clamp(0.0, 4.0) as u8)
+        .collect()
+}
+
+fn sample_masked_index_with_log_prob<const N: usize, R: Rng + ?Sized>(
+    logits: &[f32; N],
+    mask: &[bool; N],
+    temperature: f32,
+    rng: &mut R,
+) -> Option<(usize, f32)> {
+    let temperature = temperature.clamp(0.05, 5.0) as f64;
+    let max_logit = logits
+        .iter()
+        .zip(mask.iter())
+        .filter_map(|(&logit, &allowed)| (allowed && logit.is_finite()).then_some(logit as f64))
+        .max_by(f64::total_cmp)?;
+    let mut weights = [0.0_f64; N];
+    let mut total = 0.0_f64;
+    for (index, (&logit, &allowed)) in logits.iter().zip(mask.iter()).enumerate() {
+        if !allowed || !logit.is_finite() {
+            continue;
+        }
+        let w = ((logit as f64 - max_logit) / temperature).exp();
+        if w.is_finite() && w > 0.0 {
+            weights[index] = w;
+            total += w;
+        }
+    }
+    if total <= 0.0 || !total.is_finite() {
+        return None;
+    }
+    let log_z = total.ln();
+    let mut threshold = rng.random_range(0.0..total);
+    let mut chosen = None;
+    for (index, &w) in weights.iter().enumerate() {
+        if w <= 0.0 {
+            continue;
+        }
+        threshold -= w;
+        if threshold <= 0.0 {
+            chosen = Some(index);
+            break;
+        }
+    }
+    let selected = chosen.or_else(|| weights.iter().rposition(|&w| w > 0.0))?;
+    let log_prob = ((logits[selected] as f64 - max_logit) / temperature - log_z) as f32;
+    Some((selected, log_prob))
+}
+
+fn build_ppo_trace_step<const N: usize>(
+    seat_index: usize,
+    head_type: u8,
+    features: &BotFeaturesV2,
+    mask: &[bool; N],
+    action_idx: usize,
+    old_log_prob: f32,
+    value_pred: f32,
+) -> Option<PpoTraceStep> {
+    if features.feature_version != FeatureVersion::V3 {
+        return None;
+    }
+    let mut legal_mask = [0_u8; TILE_KIND_COUNT];
+    for i in 0..N.min(TILE_KIND_COUNT) {
+        legal_mask[i] = u8::from(mask[i]);
+    }
+    Some(PpoTraceStep {
+        seat_index,
+        head_type,
+        tile_planes_u8: quantize_tile_planes_u8(&features.tile_planes),
+        scalar_features: features.scalar_features.clone(),
+        discard_seq_compact: compact_discard_sequence_from_features(features),
+        legal_mask,
+        action_idx: action_idx as u8,
+        old_log_prob,
+        value_pred,
+    })
+}
+
+pub(crate) fn choose_active_turn_for_ppo(
+    context: &BotContext,
+    config: &BotPolicyConfig,
+    rng: &mut StdRng,
+) -> Option<(BotAction, Vec<PpoTraceStep>)> {
+    let path = config.model_path.as_deref().map(std::path::Path::new);
+    let (scores, features) = super::neural::neural_decision_scores_for_context(path, context)?;
+    let temperature = config.temperature.clamp(0.05, 5.0);
+    let mut traces = Vec::new();
+
+    if !context.self_kong_candidates.is_empty() {
+        let mut safe_kong_mask = [false; SELF_KONG_ACTION_COUNT];
+        safe_kong_mask[0] = true;
+        for candidate in &context.self_kong_candidates {
+            match candidate.kind {
+                BotSelfKongKind::Concealed => safe_kong_mask[1] = true,
+                BotSelfKongKind::Add => {
+                    if !context.add_kong_risk_tiles.contains(&candidate.tile_key) {
+                        safe_kong_mask[2] = true;
+                    }
+                }
+            }
+        }
+        let legal_kong_count = safe_kong_mask.iter().filter(|&&v| v).count();
+        if legal_kong_count >= 2 {
+            let (selected, log_prob) = sample_masked_index_with_log_prob(
+                &scores.self_kong_logits,
+                &safe_kong_mask,
+                temperature,
+                rng,
+            )?;
+            if let Some(step) = build_ppo_trace_step(
+                context.seat_index,
+                2,
+                &features,
+                &safe_kong_mask,
+                selected,
+                log_prob,
+                scores.value_for_risk,
+            ) {
+                traces.push(step);
+            }
+            if selected == 1 || selected == 2 {
+                let expected_kind = if selected == 1 {
+                    BotSelfKongKind::Concealed
+                } else {
+                    BotSelfKongKind::Add
+                };
+                if let Some(candidate) = context.self_kong_candidates.iter().find(|candidate| {
+                    candidate.kind == expected_kind
+                        && !(candidate.kind == BotSelfKongKind::Add
+                            && context.add_kong_risk_tiles.contains(&candidate.tile_key))
+                }) {
+                    return Some((
+                        BotAction {
+                            seat_index: context.seat_index,
+                            action_type: "kong".to_string(),
+                            tile_ids: candidate.tile_ids.clone(),
+                        },
+                        traces,
+                    ));
+                }
+            }
+        }
+    }
+
+    // PPO rollout 直接从原始 discard_logits 采样（不叠加外部启发式风险偏移），确保 old_log_prob 与 PyTorch 精确对齐
+    let legal_discard_count = features.discard_mask.iter().filter(|&&v| v).count();
+    let (tile_idx, log_prob) = sample_masked_index_with_log_prob(
+        &scores.discard_logits,
+        &features.discard_mask,
+        temperature,
+        rng,
+    )?;
+    if legal_discard_count >= 2 {
+        if let Some(step) = build_ppo_trace_step(
+            context.seat_index,
+            0,
+            &features,
+            &features.discard_mask,
+            tile_idx,
+            log_prob,
+            scores.value_for_risk,
+        ) {
+            traces.push(step);
+        }
+    }
+    let tile_key = tile_key_for_index(tile_idx);
+    let tile_id = context
+        .player
+        .concealed_tiles
+        .iter()
+        .find(|tile| !tile.is_flower && tile.tile_key == tile_key)
+        .map(|tile| tile.tile_id.clone())?;
+    Some((
+        BotAction {
+            seat_index: context.seat_index,
+            action_type: "discard".to_string(),
+            tile_ids: vec![tile_id],
+        },
+        traces,
+    ))
+}
+
+pub(crate) fn choose_claim_for_ppo(
+    context: &BotContext,
+    config: &BotPolicyConfig,
+    rng: &mut StdRng,
+) -> Option<(BotAction, Vec<PpoTraceStep>)> {
+    let path = config.model_path.as_deref().map(std::path::Path::new);
+    let (scores, features) = super::neural::neural_decision_scores_for_context(path, context)?;
+    let temperature = config.temperature.clamp(0.05, 5.0);
+    let mut claim_mask = features.claim_mask;
+    // claim_options 不含 hu 时确保 hu 槽位为 false；若包含且 always_take_legal_hu 则由上层直接和牌
+    if config.always_take_legal_hu
+        && crate::bot::action_space::claim_action_index("hu")
+            .is_some_and(|hu_idx| claim_mask[hu_idx])
+    {
+        return Some((
+            BotAction {
+                seat_index: context.seat_index,
+                action_type: "hu".to_string(),
+                tile_ids: Vec::new(),
+            },
+            Vec::new(),
+        ));
+    }
+    // 剔除无法映射到实际 option 的非法槽位，保证 mask 与可执行动作严格一致
+    for idx in 1..CLAIM_ACTION_COUNT {
+        if claim_mask[idx] {
+            let name = crate::bot::action_space::CLAIM_ACTIONS[idx];
+            if claim_option_for_ranked_action(context, name).is_none() {
+                claim_mask[idx] = false;
+            }
+        }
+    }
+    let legal_count = claim_mask.iter().filter(|&&v| v).count();
+    let (selected, log_prob) =
+        sample_masked_index_with_log_prob(&scores.claim_logits, &claim_mask, temperature, rng)?;
+    let mut traces = Vec::new();
+    if legal_count >= 2 {
+        if let Some(step) = build_ppo_trace_step(
+            context.seat_index,
+            1,
+            &features,
+            &claim_mask,
+            selected,
+            log_prob,
+            scores.value_for_risk,
+        ) {
+            traces.push(step);
+        }
+    }
+    let action_name = *crate::bot::action_space::CLAIM_ACTIONS.get(selected)?;
+    let action = if action_name == "pass" {
+        pass_action(context.seat_index)
+    } else {
+        let option = claim_option_for_ranked_action(context, action_name)?;
+        BotAction {
+            seat_index: context.seat_index,
+            action_type: option.action_type.clone(),
+            tile_ids: option.tile_ids.clone(),
+        }
+    };
+    Some((action, traces))
 }
 
 fn sample_masked_index<const N: usize, R: Rng + ?Sized>(
