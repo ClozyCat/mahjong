@@ -20,3 +20,4 @@ Mahjong_Voices/
 .claude/
 backend/onnxruntime-gpu
 backend/assets/league
+runs/
