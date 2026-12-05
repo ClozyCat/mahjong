@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 $Host.UI.RawUI.WindowTitle = "STAGE2_V4_PIPELINE"
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
@@ -20,9 +20,9 @@ function Log-Step([string]$msg) {
 if (Test-Path "backend\bot_trainer\v2\sft\checkpoints_v4_smoke\smoke_v4.onnx") {
     Log-Step "1. Rust bot_arena E2E check: smoke_v4.onnx (V4) vs live sft.onnx (V3) [16 deals]"
     & .\backend\target\release\bot_arena.exe `
-        --candidate sft `
+        --candidate fixed `
         --candidate-model backend\bot_trainer\v2\sft\checkpoints_v4_smoke\smoke_v4.onnx `
-        --baseline sft `
+        --baseline fixed `
         --baseline-model backend\assets\sft\sft.onnx `
         --deals 16 --threads 4 --seed 42 2>&1 | Tee-Object -FilePath $Log -Append
     if ($LASTEXITCODE -ne 0) {
@@ -115,9 +115,9 @@ if ($LASTEXITCODE -ne 0) {
 # 5. Initial 400-deal duplicate arena benchmark vs live PPO v4
 Log-Step "5. Running 400-deal duplicate arena: SFT v4 vs live PPO v4 (sft.onnx)..."
 & .\backend\target\release\bot_arena.exe `
-    --candidate sft `
+    --candidate fixed `
     --candidate-model $OnnxOut `
-    --baseline sft `
+    --baseline fixed `
     --baseline-model backend\assets\sft\sft.onnx `
     --deals 400 --threads 12 --seed 20261206 `
     --json-out "$CkptDir\arena_400_vs_ppo_v4.json" 2>&1 | Tee-Object -FilePath $Log -Append
