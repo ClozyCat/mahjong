@@ -33,42 +33,51 @@ if (Test-Path "backend\bot_trainer\v2\sft\checkpoints_v4_smoke\smoke_v4.onnx") {
     Remove-Item -Recurse -Force backend\bot_trainer\v2\sft\out_v9_bench, backend\bot_trainer\v2\sft\checkpoints_v4_smoke -ErrorAction SilentlyContinue
 }
 
-# 2. Export Dataset v9 (skip if out_v9 already complete)
+# 2. Export Dataset v9 (safe quota + in-place append merge to avoid 2x disk spike)
 $OutV9 = "backend\bot_trainer\v2\sft\out_v9"
 $HasV9 = (Test-Path "$OutV9\metadata.json") -and (Test-Path "$OutV9\train.jsonl") -and (Test-Path "$OutV9\val.jsonl")
 if (-not $HasV9) {
     $BotZoneOut = "backend\bot_trainer\v2\sft\out_v9_botzone"
     $Datasets2Out = "backend\bot_trainer\v2\sft\out_v9_datasets2"
-    Remove-Item -Recurse -Force $BotZoneOut, $Datasets2Out, $OutV9 -ErrorAction SilentlyContinue
+    $HasBotZone = (Test-Path "$BotZoneOut\metadata.json") -and (Test-Path "$BotZoneOut\train.jsonl") -and (Test-Path "$BotZoneOut\val.jsonl")
 
-    Log-Step "2a. Exporting BotZone data.txt (schema 9, 16 workers)..."
-    & .\backend\target\release\export_bot_dataset_v2.exe `
-        --input backend\bot_trainer\datasets\data.txt `
-        --output $BotZoneOut `
-        --workers 16 --progress-every 10000 2>&1 | Tee-Object -FilePath $Log -Append
-    if ($LASTEXITCODE -ne 0) {
-        Log-Step "ERROR: BotZone export failed ($LASTEXITCODE)"
-        exit 1
+    if (-not $HasBotZone) {
+        Remove-Item -Recurse -Force $BotZoneOut -ErrorAction SilentlyContinue
+        Log-Step "2a. Exporting BotZone data.txt (schema 9, 16 workers)..."
+        & .\backend\target\release\export_bot_dataset_v2.exe `
+            --input backend\bot_trainer\datasets\data.txt `
+            --output $BotZoneOut `
+            --workers 16 --progress-every 10000 2>&1 | Tee-Object -FilePath $Log -Append
+        if ($LASTEXITCODE -ne 0) {
+            Log-Step "ERROR: BotZone export failed ($LASTEXITCODE)"
+            exit 1
+        }
+    } else {
+        Log-Step "2a. Reusing completed BotZone export at $BotZoneOut."
     }
 
     if (Test-Path "backend\bot_trainer\datasets2") {
-        Log-Step "2b. Exporting datasets2 (schema 9, 16 workers)..."
+        Remove-Item -Recurse -Force $Datasets2Out -ErrorAction SilentlyContinue
+        Log-Step "2b. Exporting datasets2 (schema 9, safe quota --max-matches 200000, 16 workers)..."
         & .\backend\target\release\export_bot_dataset_v2_datasets2.exe `
             --input backend\bot_trainer\datasets2 `
             --output $Datasets2Out `
+            --max-matches 200000 `
             --workers 16 --progress-every 10000 2>&1 | Tee-Object -FilePath $Log -Append
         if ($LASTEXITCODE -ne 0) {
             Log-Step "ERROR: datasets2 export failed ($LASTEXITCODE)"
             exit 1
         }
 
-        Log-Step "2c. Merging BotZone + datasets2 into $OutV9..."
-        & $Python -c "import sys; from pathlib import Path; sys.path.insert(0, 'backend/bot_trainer/v2/sft'); from run_sft_pipeline import merge_exported_datasets; merge_exported_datasets((Path('backend/bot_trainer/v2/sft/out_v9_botzone'), Path('backend/bot_trainer/v2/sft/out_v9_datasets2')), Path('backend/bot_trainer/v2/sft/out_v9'))" 2>&1 | Tee-Object -FilePath $Log -Append
+        Log-Step "2c. In-place merging BotZone + datasets2 into $OutV9 (zero 2x disk spike)..."
+        Remove-Item -Recurse -Force $OutV9 -ErrorAction SilentlyContinue
+        Move-Item $BotZoneOut $OutV9
+        & $Python -c "import shutil; from pathlib import Path; dst = Path('backend/bot_trainer/v2/sft/out_v9'); src = Path('backend/bot_trainer/v2/sft/out_v9_datasets2'); assert (dst / 'metadata.json').read_text(encoding='utf-8') == (src / 'metadata.json').read_text(encoding='utf-8'), 'metadata mismatch'; [ (shutil.copyfileobj(sf.open('rb'), (dst / name).open('ab'), 16*1024*1024), sf.unlink()) for name in ('train.jsonl', 'val.jsonl', 'test.jsonl') for sf in [src / name] if sf.exists() ]" 2>&1 | Tee-Object -FilePath $Log -Append
         if ($LASTEXITCODE -ne 0) {
-            Log-Step "ERROR: merge failed ($LASTEXITCODE)"
+            Log-Step "ERROR: in-place merge failed ($LASTEXITCODE)"
             exit 1
         }
-        Remove-Item -Recurse -Force $BotZoneOut, $Datasets2Out -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $Datasets2Out -ErrorAction SilentlyContinue
     } else {
         Log-Step "2b. datasets2 not found; moving BotZone export to $OutV9"
         Move-Item $BotZoneOut $OutV9
@@ -80,11 +89,11 @@ if (-not $HasV9) {
 
 # 3. Train SFT v4 (GuobiaoTransformerActor) on RTX A3000 12GB
 $CkptDir = "backend\bot_trainer\v2\sft\checkpoints_v4"
-Log-Step "3. Starting SFT v4 training (GuobiaoTransformerActor, BF16, bs=1024x4=4096, 14 epochs)..."
+Log-Step "3. Starting SFT v4 training (GuobiaoTransformerActor, BF16, bs=1024x4=4096, 10 epochs)..."
 & $Python backend\bot_trainer\v2\sft\train.py `
     --data $OutV9 `
     --output $CkptDir `
-    --epochs 14 `
+    --epochs 10 `
     --batch-size 1024 `
     --grad-accum-steps 4 `
     --num-workers 4 `
@@ -95,7 +104,7 @@ Log-Step "3. Starting SFT v4 training (GuobiaoTransformerActor, BF16, bs=1024x4=
     --lr-min 1.5e-5 `
     --weight-decay 2e-4 `
     --winner-weight-boost 1.15 `
-    --early-stop-patience 4 2>&1 | Tee-Object -FilePath $Log -Append
+    --early-stop-patience 3 2>&1 | Tee-Object -FilePath $Log -Append
 if ($LASTEXITCODE -ne 0) {
     Log-Step "ERROR: SFT v4 training failed ($LASTEXITCODE)"
     exit 1
