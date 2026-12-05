@@ -140,6 +140,7 @@ pub fn plan_round_start_payload(
         score_trackers: RoundScoreTrackers {
             kong_entries: Vec::new(),
             table_events: Vec::new(),
+            discard_is_tsumogiri_by_seat: Vec::new(),
         },
         last_action_context,
         rule_state: RuleRuntimeState::default(),

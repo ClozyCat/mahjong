@@ -9,6 +9,7 @@ import type { TableSeatScene } from './sceneModel';
 interface SeatZoneProps {
   scene: TableSeatScene;
   discards: string[];
+  discardIsTsumogiri?: boolean[];
   activeSeat: Seat;
   lastDiscardSeat: Seat | null;
   selectedTileCode: string | null;
@@ -54,6 +55,7 @@ function getPlayerInfoName(player: TableSeatScene['player']) {
 export const SeatZone = memo(function SeatZone({
   scene,
   discards,
+  discardIsTsumogiri,
   activeSeat,
   lastDiscardSeat,
   selectedTileCode,
@@ -142,6 +144,7 @@ export const SeatZone = memo(function SeatZone({
             {discards.map((tile, index) => {
               const isLastDiscard = lastDiscardSeat === seat && index === discards.length - 1;
               const isSpotlightHidden = isLastDiscard && hasSpotlightDiscard;
+              const isTsumogiri = Boolean(discardIsTsumogiri?.[index]);
 
               return (
                 <MahjongTile
@@ -149,6 +152,7 @@ export const SeatZone = memo(function SeatZone({
                   code={tile}
                   variant="discard"
                   isLastDiscard={isLastDiscard}
+                  isTsumogiri={isTsumogiri}
                   relatedTileCode={selectedTileCode}
                   style={isSpotlightHidden ? { visibility: 'hidden' } : undefined}
                 />

@@ -347,6 +347,7 @@ mod tests {
                         tile_key: Some("w1".to_string()),
                     }],
                     table_events: Vec::new(),
+                    discard_is_tsumogiri_by_seat: Vec::new(),
                 },
                 last_action_context: LastActionContext::default(),
                 rule_state: RuleRuntimeState::default(),

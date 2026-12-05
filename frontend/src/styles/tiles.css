@@ -224,6 +224,19 @@
     0 0 calc(var(--tile-unit) * 8) color-mix(in srgb, var(--accent) 32%, transparent);
 }
 
+/* Tsumogiri (摸切) river tile: subtly dimmed cool-ivory tint, matching Mahjong Soul / Tenhou */
+.mahjong-tile--discard.mahjong-tile--tsumogiri .mahjong-tile__shell {
+  filter: brightness(0.84) saturate(0.85);
+}
+
+.mahjong-tile--discard.mahjong-tile--tsumogiri .mahjong-tile__face-area {
+  background: color-mix(in srgb, #dfe4ea 38%, var(--theme-paper));
+}
+
+.mahjong-tile--discard.mahjong-tile--tsumogiri .mahjong-tile__face-image {
+  filter: saturate(0.88) contrast(0.96);
+}
+
 /* ------- Hand tile special sizing ------- */
 
 .battle-screen .mahjong-tile--hand {

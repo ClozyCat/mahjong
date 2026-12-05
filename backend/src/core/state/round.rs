@@ -95,9 +95,55 @@ pub struct RoundScoreTrackers {
     pub kong_entries: Vec<KongTrackerEntry>,
     #[serde(default)]
     pub table_events: Vec<TableEventState>,
+    #[serde(default)]
+    pub discard_is_tsumogiri_by_seat: Vec<Vec<bool>>,
 }
 
 impl RoundScoreTrackers {
+    pub fn record_discard_tsumogiri(
+        &mut self,
+        seat_index: usize,
+        total_discards_after_push: usize,
+        is_tsumogiri: bool,
+    ) {
+        if self.discard_is_tsumogiri_by_seat.len() <= seat_index {
+            self.discard_is_tsumogiri_by_seat
+                .resize_with(seat_index + 1, Vec::new);
+        }
+        let flags = &mut self.discard_is_tsumogiri_by_seat[seat_index];
+        let expected_before = total_discards_after_push.saturating_sub(1);
+        if flags.len() < expected_before {
+            flags.resize(expected_before, false);
+        } else if flags.len() > expected_before {
+            flags.truncate(expected_before);
+        }
+        flags.push(is_tsumogiri);
+    }
+
+    pub fn pop_claimed_discard_tsumogiri(&mut self, seat_index: usize, remaining_discards: usize) {
+        if let Some(flags) = self.discard_is_tsumogiri_by_seat.get_mut(seat_index) {
+            flags.truncate(remaining_discards);
+        }
+    }
+
+    pub fn discard_is_tsumogiri_for_seat(
+        &self,
+        seat_index: usize,
+        discard_count: usize,
+    ) -> Vec<bool> {
+        let mut out = self
+            .discard_is_tsumogiri_by_seat
+            .get(seat_index)
+            .cloned()
+            .unwrap_or_default();
+        if out.len() < discard_count {
+            out.resize(discard_count, false);
+        } else if out.len() > discard_count {
+            out.truncate(discard_count);
+        }
+        out
+    }
+
     pub(crate) fn from_value(value: Option<&Value>) -> Self {
         let Some(value) = value else {
             return Self::default();
@@ -122,9 +168,30 @@ impl RoundScoreTrackers {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let discard_is_tsumogiri_by_seat = value
+            .get("discard_is_tsumogiri_by_seat")
+            .and_then(Value::as_array)
+            .map(|seats| {
+                seats
+                    .iter()
+                    .map(|flags| {
+                        flags
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .map(|v| v.as_bool().unwrap_or(false))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         Self {
             kong_entries,
             table_events,
+            discard_is_tsumogiri_by_seat,
         }
     }
 }

@@ -417,6 +417,7 @@ export function BattleScreen({
           <div className="battle-stage__table-wrap">
             <TableStage
               discards={viewModel.discards}
+              discardIsTsumogiri={viewModel.discardIsTsumogiri}
               selectedTileCode={viewModel.selectedTileCode}
               activeSeat={viewModel.activePlayerSeat}
               actionIndicatorSeat={viewModel.actionIndicatorSeat}

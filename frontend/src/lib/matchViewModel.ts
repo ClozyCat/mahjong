@@ -994,6 +994,38 @@ function createDiscards(state: SessionState, options: MatchViewModelOptions = {}
   return empty;
 }
 
+function createDiscardIsTsumogiri(
+  state: SessionState,
+  options: MatchViewModelOptions = {},
+): Record<Seat, boolean[]> {
+  const empty: Record<Seat, boolean[]> = {
+    bottom: [],
+    left: [],
+    top: [],
+    right: [],
+  };
+
+  const snapshot = state.roomSnapshot?.payload;
+  if (!snapshot?.private_state) {
+    return empty;
+  }
+
+  const localSeat = getPerspectiveSeat(state, options);
+  for (const player of snapshot.private_state.players) {
+    const discards = normalizeTileCodeList(player.discards);
+    const rawFlags = Array.isArray(player.discard_is_tsumogiri) ? player.discard_is_tsumogiri : [];
+    empty[toRelativeSeat(localSeat, player.seat_index)] = discards.map((_, index) => Boolean(rawFlags[index]));
+  }
+
+  const optimisticDiscard = getOptimisticDiscard(state);
+  if (optimisticDiscard) {
+    const optimisticSeat = toRelativeSeat(localSeat, optimisticDiscard.seatIndex);
+    empty[optimisticSeat] = [...empty[optimisticSeat], Boolean(optimisticDiscard.isTsumogiri)];
+  }
+
+  return empty;
+}
+
 function createSelectedTileCode(state: SessionState, options: MatchViewModelOptions = {}) {
   if (state.selectionMode !== 'single' || state.selectedTileIds.length !== 1) {
     return null;
@@ -1947,6 +1979,7 @@ export function createMatchViewModel(state: SessionState, options: MatchViewMode
     waitingControls,
     tableSettings: createTableSettings(state),
     discards: createDiscards(state, options),
+    discardIsTsumogiri: createDiscardIsTsumogiri(state, options),
     selectedTileCode: createSelectedTileCode(state, options),
     localHand: createLocalHand(state, options),
     handInsight: createHandInsight(state),

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::Serialize;
 
+use backend::bot::FeatureVersion;
 use backend::bot::batch_infer;
 use backend::bot::policy::{BotPolicyConfig, PpoTraceStep};
 use backend::core::engine::try_handle_player_action_in_room_state;
@@ -26,7 +28,11 @@ use backend::rules::standard::flow::start_single_round_in_room_state;
 
 const TILE_KIND_COUNT: usize = 34;
 const TILE_PLANE_COUNT_V3: usize = 24;
+const TILE_DISCRETE_PLANE_COUNT_V4: usize = 30;
+const TILE_TACTICAL_PLANE_COUNT_V4: usize = 4;
+const TILE_PLANE_COUNT_V4: usize = 34;
 const SCALAR_FEATURE_COUNT_V3: usize = 18;
+const SCALAR_FEATURE_COUNT_V4: usize = 26;
 const ORACLE_TILE_PLANE_COUNT: usize = 8;
 const ORACLE_SCALAR_COUNT: usize = 12;
 const MAX_ACTIONS_PER_HAND: usize = 600;
@@ -43,8 +49,10 @@ struct RolloutArgs {
     anchor_model: String,
     opponent_pool: Option<PathBuf>,
     pool_gpu_ids: Vec<u32>,
+    pool_gpu_weights: Vec<f32>,
     infer_socket: Option<PathBuf>,
     infer_batch: usize,
+    feature_version: FeatureVersion,
     output_dir: PathBuf,
     hands: usize,
     seed: u64,
@@ -87,6 +95,7 @@ enum RolloutTask {
 #[derive(Default)]
 struct RolloutBuffer {
     tile_planes: Vec<u8>,
+    tactical_planes: Vec<u16>,
     scalar_features: Vec<f32>,
     discard_seq: Vec<u8>,
     legal_mask: Vec<u8>,
@@ -102,6 +111,7 @@ struct RolloutBuffer {
     opp_tenpai: Vec<u8>,
     opp_risk: Vec<u8>,
     opp_risk_mask: Vec<u8>,
+    opp_fan_threat: Vec<f32>,
     oracle_tile_planes: Vec<u8>,
     oracle_scalars: Vec<f32>,
     seat_baseline: Vec<f32>,
@@ -121,6 +131,7 @@ struct RolloutBuffer {
     dup_sft_total_delta: i64,
     dup_pool_deals: u64,
     dup_pool_total_delta: i64,
+    pool_model_stats: HashMap<String, (u64, i64)>,
 }
 
 impl RolloutBuffer {
@@ -130,6 +141,7 @@ impl RolloutBuffer {
 
     fn merge(&mut self, mut other: Self) {
         self.tile_planes.append(&mut other.tile_planes);
+        self.tactical_planes.append(&mut other.tactical_planes);
         self.scalar_features.append(&mut other.scalar_features);
         self.discard_seq.append(&mut other.discard_seq);
         self.legal_mask.append(&mut other.legal_mask);
@@ -145,6 +157,7 @@ impl RolloutBuffer {
         self.opp_tenpai.append(&mut other.opp_tenpai);
         self.opp_risk.append(&mut other.opp_risk);
         self.opp_risk_mask.append(&mut other.opp_risk_mask);
+        self.opp_fan_threat.append(&mut other.opp_fan_threat);
         self.oracle_tile_planes.append(&mut other.oracle_tile_planes);
         self.oracle_scalars.append(&mut other.oracle_scalars);
         self.seat_baseline.append(&mut other.seat_baseline);
@@ -166,6 +179,11 @@ impl RolloutBuffer {
         self.dup_sft_total_delta += other.dup_sft_total_delta;
         self.dup_pool_deals += other.dup_pool_deals;
         self.dup_pool_total_delta += other.dup_pool_total_delta;
+        for (model, (deals, delta)) in other.pool_model_stats {
+            let entry = self.pool_model_stats.entry(model).or_insert((0, 0));
+            entry.0 += deals;
+            entry.1 += delta;
+        }
     }
 }
 
@@ -217,11 +235,13 @@ struct RolloutManifest {
     num_episodes: u64,
     hands_requested: usize,
     aborted_hands: u64,
+    feature_version: u8,
     tile_plane_count: usize,
     scalar_feature_count: usize,
     oracle_tile_plane_count: usize,
     oracle_scalar_count: usize,
     discard_seq_len: usize,
+    discard_seq_cols: usize,
     head_counts: [u64; 3],
     mean_score_delta: f64,
     win_rate: f64,
@@ -235,6 +255,7 @@ struct RolloutManifest {
     dup_sft_mean_delta: f64,
     dup_pool_deals: u64,
     dup_pool_mean_delta: f64,
+    pool_model_mean_deltas: HashMap<String, (u64, f64)>,
     elapsed_secs: f64,
     steps_per_sec: f64,
     temperature: f32,
@@ -260,8 +281,13 @@ fn main() -> Result<()> {
     let threads = args.threads.max(1).min(tasks.len().max(1));
 
     if let Some(ref sock_path) = args.infer_socket {
-        batch_infer::connect_unix_socket(sock_path, args.infer_batch, threads)
-            .map_err(|e| anyhow::anyhow!(e))?;
+        batch_infer::connect_unix_socket_with_version(
+            sock_path,
+            args.infer_batch,
+            threads,
+            args.feature_version,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
     }
 
     let started = Instant::now();
@@ -348,6 +374,27 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn sample_pool_index(pool_len: usize, weights: &[f32], rng: &mut StdRng) -> usize {
+    if pool_len <= 1 {
+        return 0;
+    }
+    if weights.len() == pool_len {
+        let total: f32 = weights.iter().map(|&w| w.max(0.0)).sum();
+        if total > 0.0 && total.is_finite() {
+            let mut thresh = rng.random_range(0.0..total);
+            for (idx, &w) in weights.iter().enumerate() {
+                let w_pos = w.max(0.0);
+                thresh -= w_pos;
+                if thresh <= 0.0 {
+                    return idx;
+                }
+            }
+            return pool_len - 1;
+        }
+    }
+    rng.random_range(0..pool_len)
+}
+
 fn build_rollout_tasks(args: &RolloutArgs, pool_models: &[String]) -> Vec<RolloutTask> {
     let mut tasks = Vec::new();
     let mut rng = StdRng::seed_from_u64(args.seed ^ 0x517C_C1B7_2722_0A95);
@@ -380,7 +427,7 @@ fn build_rollout_tasks(args: &RolloutArgs, pool_models: &[String]) -> Vec<Rollou
             } else {
                 let learner_seat = hand_idx % 4;
                 let opponent_models = std::array::from_fn(|_| {
-                    let pick = rng.random_range(0..pool_models.len());
+                    let pick = sample_pool_index(pool_models.len(), &args.pool_gpu_weights, &mut rng);
                     pool_models[pick].clone()
                 });
                 tasks.push(RolloutTask::Single1v3 {
@@ -432,7 +479,7 @@ fn build_rollout_tasks(args: &RolloutArgs, pool_models: &[String]) -> Vec<Rollou
         let hand_seed = args
             .seed
             .wrapping_add((deal_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let pick = rng.random_range(0..pool_models.len());
+        let pick = sample_pool_index(pool_models.len(), &args.pool_gpu_weights, &mut rng);
         tasks.push(RolloutTask::Duplicate1v3 {
             deal_idx,
             hand_seed,
@@ -587,6 +634,12 @@ fn execute_rollout_task(task: &RolloutTask, args: &RolloutArgs, out: &mut Rollou
             } else if *match_mode == 2 {
                 out.dup_pool_deals += 1;
                 out.dup_pool_total_delta += deal_learner_delta_sum;
+                let entry = out
+                    .pool_model_stats
+                    .entry(opponent_model.clone())
+                    .or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += deal_learner_delta_sum;
             }
         }
     }
@@ -774,12 +827,27 @@ fn commit_episode(
     for (i, step) in ep.steps.into_iter().enumerate() {
         let is_last = i + 1 == n;
         let t = step.trace;
-        if t.tile_planes_u8.len() != TILE_PLANE_COUNT_V3 * TILE_KIND_COUNT
-            || t.scalar_features.len() != SCALAR_FEATURE_COUNT_V3
-        {
+        let valid_step = match t.feature_version {
+            FeatureVersion::V4 => {
+                t.tile_planes_u8.len() == TILE_DISCRETE_PLANE_COUNT_V4 * TILE_KIND_COUNT
+                    && t.tactical_planes_u16.len() == TILE_TACTICAL_PLANE_COUNT_V4 * TILE_KIND_COUNT
+                    && t.scalar_features.len() == SCALAR_FEATURE_COUNT_V4
+            }
+            FeatureVersion::V3 => {
+                t.tile_planes_u8.len() == TILE_PLANE_COUNT_V3 * TILE_KIND_COUNT
+                    && t.scalar_features.len() == SCALAR_FEATURE_COUNT_V3
+            }
+            _ => false,
+        };
+        if !valid_step {
             continue;
         }
         out.tile_planes.extend_from_slice(&t.tile_planes_u8);
+        if t.feature_version == FeatureVersion::V4 {
+            out.tactical_planes.extend_from_slice(&t.tactical_planes_u16);
+            out.opp_fan_threat
+                .extend_from_slice(&step.oracle_scalars[6..9]);
+        }
         out.scalar_features.extend_from_slice(&t.scalar_features);
         out.discard_seq.extend_from_slice(&t.discard_seq_compact);
         out.legal_mask.extend_from_slice(&t.legal_mask);
@@ -1105,6 +1173,15 @@ fn write_u8_file(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn write_u16_file(path: &Path, data: &[u16]) -> Result<()> {
+    let mut w = BufWriter::new(File::create(path)?);
+    for &v in data {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
 fn write_f32_file(path: &Path, data: &[f32]) -> Result<()> {
     let mut w = BufWriter::new(File::create(path)?);
     for &v in data {
@@ -1123,7 +1200,15 @@ fn write_rollout_shards(
     gpu_infer_batches: usize,
 ) -> Result<()> {
     fs::create_dir_all(output_dir)?;
+    let is_v4 = args.feature_version == FeatureVersion::V4;
     write_u8_file(&output_dir.join("tile_planes.bin"), &buf.tile_planes)?;
+    if is_v4 {
+        write_u16_file(&output_dir.join("tactical_planes.bin"), &buf.tactical_planes)?;
+        write_f32_file(&output_dir.join("opp_fan_threat.bin"), &buf.opp_fan_threat)?;
+    } else {
+        let _ = fs::remove_file(output_dir.join("tactical_planes.bin"));
+        let _ = fs::remove_file(output_dir.join("opp_fan_threat.bin"));
+    }
     write_f32_file(&output_dir.join("scalar_features.bin"), &buf.scalar_features)?;
     write_u8_file(&output_dir.join("discard_seq.bin"), &buf.discard_seq)?;
     write_u8_file(&output_dir.join("legal_mask.bin"), &buf.legal_mask)?;
@@ -1148,16 +1233,38 @@ fn write_rollout_shards(
     write_u8_file(&output_dir.join("match_mode.bin"), &buf.match_mode)?;
 
     let eps = buf.episodes.max(1) as f64;
+    let pool_model_mean_deltas = buf
+        .pool_model_stats
+        .iter()
+        .map(|(k, &(deals, delta_sum))| {
+            let mean = if deals > 0 {
+                delta_sum as f64 / (deals * 4) as f64
+            } else {
+                0.0
+            };
+            (k.clone(), (deals, mean))
+        })
+        .collect();
     let manifest = RolloutManifest {
         num_steps: buf.num_steps(),
         num_episodes: buf.episodes,
         hands_requested: args.hands,
         aborted_hands: buf.aborted_hands,
-        tile_plane_count: TILE_PLANE_COUNT_V3,
-        scalar_feature_count: SCALAR_FEATURE_COUNT_V3,
+        feature_version: if is_v4 { 4 } else { 3 },
+        tile_plane_count: if is_v4 {
+            TILE_PLANE_COUNT_V4
+        } else {
+            TILE_PLANE_COUNT_V3
+        },
+        scalar_feature_count: if is_v4 {
+            SCALAR_FEATURE_COUNT_V4
+        } else {
+            SCALAR_FEATURE_COUNT_V3
+        },
         oracle_tile_plane_count: ORACLE_TILE_PLANE_COUNT,
         oracle_scalar_count: ORACLE_SCALAR_COUNT,
-        discard_seq_len: 32,
+        discard_seq_len: if is_v4 { 128 } else { 32 },
+        discard_seq_cols: if is_v4 { 4 } else { 3 },
         head_counts: buf.head_counts,
         mean_score_delta: buf.total_score_delta as f64 / eps,
         win_rate: buf.wins as f64 / eps,
@@ -1183,6 +1290,7 @@ fn write_rollout_shards(
         } else {
             0.0
         },
+        pool_model_mean_deltas,
         elapsed_secs: elapsed,
         steps_per_sec: buf.num_steps() as f64 / elapsed,
         temperature: args.temperature,
@@ -1222,8 +1330,10 @@ fn parse_args() -> Result<RolloutArgs> {
     let mut anchor_model = String::from("backend/assets/sft/sft.onnx");
     let mut opponent_pool: Option<PathBuf> = None;
     let mut pool_gpu_ids: Vec<u32> = Vec::new();
+    let mut pool_gpu_weights: Vec<f32> = Vec::new();
     let mut infer_socket: Option<PathBuf> = None;
     let mut infer_batch = 64_usize;
+    let mut feature_version = FeatureVersion::V3;
     let mut output_dir = PathBuf::from("/tmp/ppo_rollout");
     let mut hands = 256_usize;
     let mut seed = 1_u64;
@@ -1253,6 +1363,22 @@ fn parse_args() -> Result<RolloutArgs> {
                     .map(|s| s.trim().parse::<u32>())
                     .collect::<std::result::Result<Vec<_>, _>>()?;
             }
+            "--pool-gpu-weights" => {
+                let raw = next_arg(&mut args, "--pool-gpu-weights")?;
+                pool_gpu_weights = raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().parse::<f32>())
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+            }
+            "--feature-version" => {
+                let raw = next_arg(&mut args, "--feature-version")?;
+                feature_version = match raw.trim() {
+                    "3" | "v3" | "V3" => FeatureVersion::V3,
+                    "4" | "v4" | "V4" => FeatureVersion::V4,
+                    other => bail!("unsupported --feature-version: {other} (expected 3 or 4)"),
+                };
+            }
             "--infer-socket" => {
                 infer_socket = Some(PathBuf::from(next_arg(&mut args, "--infer-socket")?))
             }
@@ -1280,8 +1406,10 @@ fn parse_args() -> Result<RolloutArgs> {
         anchor_model,
         opponent_pool,
         pool_gpu_ids,
+        pool_gpu_weights,
         infer_socket,
         infer_batch,
+        feature_version,
         output_dir,
         hands,
         seed,

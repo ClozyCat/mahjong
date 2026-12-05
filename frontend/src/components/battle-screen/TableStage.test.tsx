@@ -1762,4 +1762,37 @@ describe('TableStage', () => {
     expect(screen.getByText('🎉小A已由“Lv.11”飞升为“Lv.15”🍾')).toBeInTheDocument();
     expect(document.querySelector('.table-stage__barrage-layer')).not.toBeNull();
   });
+
+  it('marks tsumogiri discards in both river and spotlight while keeping hand-cut tiles unmuted', () => {
+    const { container } = render(
+      <TableStage
+        discards={{
+          top: ['w1', 'w2', 'w3'],
+          left: [],
+          right: [],
+          bottom: [],
+        }}
+        discardIsTsumogiri={{
+          top: [false, true, true],
+          left: [],
+          right: [],
+          bottom: [],
+        }}
+        activeSeat="top"
+        lastDiscard="w3"
+        lastDiscardSeat="top"
+        promptText={null}
+      />,
+    );
+
+    const riverTiles = container.querySelectorAll('.table-stage__river--top .mahjong-tile');
+    expect(riverTiles).toHaveLength(3);
+    expect(riverTiles[0]).not.toHaveClass('mahjong-tile--tsumogiri');
+    expect(riverTiles[1]).toHaveClass('mahjong-tile--tsumogiri');
+    expect(riverTiles[1]).toHaveAttribute('data-tsumogiri', 'true');
+    expect(riverTiles[2]).toHaveClass('mahjong-tile--tsumogiri');
+
+    const spotlightTile = container.querySelector('.table-stage__spotlight--top .mahjong-tile');
+    expect(spotlightTile).toHaveClass('mahjong-tile--tsumogiri');
+  });
 });

@@ -80,6 +80,7 @@ struct PlayerSeatView {
     display_melds: Vec<DisplayMeldView>,
     flowers: Vec<String>,
     discards: Vec<String>,
+    discard_is_tsumogiri: Vec<bool>,
     selected_multiplier: i64,
 }
 
@@ -531,6 +532,9 @@ fn private_round_state(
                     .iter()
                     .map(|tile| tile.tile_key.clone())
                     .collect(),
+                discard_is_tsumogiri: round
+                    .score_trackers
+                    .discard_is_tsumogiri_for_seat(player.seat, player.discards.len()),
                 selected_multiplier: round
                     .rule_state
                     .player_multipliers
@@ -1558,6 +1562,7 @@ mod tests {
                         tile_key: Some("t5".to_string()),
                     }],
                     table_events: Vec::new(),
+                    discard_is_tsumogiri_by_seat: Vec::new(),
                 },
                 ..Default::default()
             }),

@@ -10,13 +10,16 @@ use std::time::{Duration, Instant};
 
 use super::action_space::{CLAIM_ACTION_COUNT, SELF_KONG_ACTION_COUNT, TILE_KIND_COUNT};
 use super::features::{
-    BotFeaturesV2, FeatureVersion, SCALAR_FEATURE_COUNT_V3, discard_event_feature_count_v2,
-    discard_sequence_length_v2, tile_plane_count_v3,
+    BotFeaturesV2, EVENT_FEATURE_COUNT_V4, EVENT_SEQUENCE_LENGTH_V4, FeatureVersion,
+    SCALAR_FEATURE_COUNT_V3, SCALAR_FEATURE_COUNT_V4, discard_event_feature_count_v2,
+    discard_sequence_length_v2, tile_plane_count_v3, tile_plane_count_v4,
 };
 use super::neural::NeuralDecisionScores;
 
 pub const GPU_MODEL_PREFIX: &str = "gpu:";
-pub const WIRE_ITEM_BYTES: usize = 24 * 34 + 18 * 4 + 96; // 816 + 72 + 96 = 984 bytes
+pub const WIRE_ITEM_BYTES_V3: usize = 24 * 34 + 18 * 4 + 32 * 3; // 816 + 72 + 96 = 984 bytes
+pub const WIRE_ITEM_BYTES_V4: usize = 30 * 34 + 4 * 34 * 2 + 26 * 4 + 128 * 4; // 1020 + 272 + 104 + 512 = 1908 bytes
+pub const WIRE_ITEM_BYTES: usize = WIRE_ITEM_BYTES_V3;
 pub const WIRE_RESP_FLOATS: usize = 34 + 7 + 3 + 2 + 1 + 1 + 3 + 3 * 34; // 153 f32 = 612 bytes
 
 pub fn parse_gpu_model_id(path: &Path) -> Option<u32> {
@@ -100,7 +103,7 @@ thread_local! {
 
 struct PendingReq {
     model_id: u32,
-    payload: [u8; WIRE_ITEM_BYTES],
+    payload: Vec<u8>,
     reply: Arc<ReplySlot>,
 }
 
@@ -113,6 +116,7 @@ struct BatchInferClient {
     state: Mutex<QueueState>,
     cv: Condvar,
     max_batch: usize,
+    feature_version: FeatureVersion,
     active_workers: AtomicUsize,
     total_calls: AtomicUsize,
     total_batches: AtomicUsize,
@@ -125,13 +129,22 @@ fn global_slot() -> &'static RwLock<Option<Arc<BatchInferClient>>> {
     GLOBAL_CLIENT.get_or_init(|| RwLock::new(None))
 }
 
-fn pack_features_v3(features: &BotFeaturesV2) -> Option<[u8; WIRE_ITEM_BYTES]> {
+pub fn active_feature_version() -> FeatureVersion {
+    global_slot()
+        .read()
+        .expect("global client lock poisoned")
+        .as_ref()
+        .map(|c| c.feature_version)
+        .unwrap_or(FeatureVersion::V3)
+}
+
+fn pack_features_v3(features: &BotFeaturesV2) -> Option<Vec<u8>> {
     let plane_len = tile_plane_count_v3() * TILE_KIND_COUNT;
     let scalar_len = SCALAR_FEATURE_COUNT_V3;
     if features.tile_planes.len() != plane_len || features.scalar_features.len() != scalar_len {
         return None;
     }
-    let mut buf = [0_u8; WIRE_ITEM_BYTES];
+    let mut buf = vec![0_u8; WIRE_ITEM_BYTES_V3];
     for (i, &v) in features.tile_planes.iter().enumerate() {
         buf[i] = (v * 4.0).round().clamp(0.0, 4.0) as u8;
     }
@@ -170,7 +183,70 @@ fn pack_features_v3(features: &BotFeaturesV2) -> Option<[u8; WIRE_ITEM_BYTES]> {
     Some(buf)
 }
 
-fn unpack_scores(bytes: &[u8]) -> NeuralDecisionScores {
+fn pack_features_v4(features: &BotFeaturesV2) -> Option<Vec<u8>> {
+    let total_plane_len = tile_plane_count_v4() * TILE_KIND_COUNT;
+    let discrete_plane_len = 30 * TILE_KIND_COUNT;
+    let scalar_len = SCALAR_FEATURE_COUNT_V4;
+    if features.tile_planes.len() != total_plane_len || features.scalar_features.len() != scalar_len
+    {
+        return None;
+    }
+    let mut buf = vec![0_u8; WIRE_ITEM_BYTES_V4];
+    for (i, &v) in features.tile_planes[..discrete_plane_len].iter().enumerate() {
+        buf[i] = (v * 4.0).round().clamp(0.0, 4.0) as u8;
+    }
+    let mut offset = discrete_plane_len;
+    for &v in &features.tile_planes[discrete_plane_len..total_plane_len] {
+        let q = (v * 1000.0).round().clamp(0.0, 1000.0) as u16;
+        buf[offset..offset + 2].copy_from_slice(&q.to_le_bytes());
+        offset += 2;
+    }
+    for &s in &features.scalar_features {
+        buf[offset..offset + 4].copy_from_slice(&s.to_le_bytes());
+        offset += 4;
+    }
+    let seq_len = EVENT_SEQUENCE_LENGTH_V4;
+    let event_dim = EVENT_FEATURE_COUNT_V4;
+    for slot in 0..seq_len {
+        let base = slot * event_dim;
+        if base + event_dim > features.discard_sequence.len() {
+            break;
+        }
+        let slice = &features.discard_sequence[base..base + event_dim];
+        if slice[47] <= 0.5 {
+            continue;
+        }
+        let mut tile_code = 0_u8;
+        for t in 0..TILE_KIND_COUNT {
+            if slice[t] > 0.5 {
+                tile_code = (t + 1) as u8;
+                break;
+            }
+        }
+        let mut seat_code = 0_u8;
+        for s in 0..4 {
+            if slice[TILE_KIND_COUNT + s] > 0.5 {
+                seat_code = (s + 1) as u8;
+                break;
+            }
+        }
+        let mut kind_code = 0_u8;
+        for k in 0..7 {
+            if slice[38 + k] > 0.5 {
+                kind_code = (k + 1) as u8;
+                break;
+            }
+        }
+        let latest = if slice[46] > 0.5 { 1_u8 } else { 0_u8 };
+        buf[offset + slot * 4] = tile_code;
+        buf[offset + slot * 4 + 1] = seat_code;
+        buf[offset + slot * 4 + 2] = kind_code;
+        buf[offset + slot * 4 + 3] = latest;
+    }
+    Some(buf)
+}
+
+fn unpack_scores(bytes: &[u8], feature_version: FeatureVersion) -> NeuralDecisionScores {
     let mut floats = [0.0_f32; WIRE_RESP_FLOATS];
     for (i, chunk) in bytes.chunks_exact(4).take(WIRE_RESP_FLOATS).enumerate() {
         floats[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -195,7 +271,7 @@ fn unpack_scores(bytes: &[u8]) -> NeuralDecisionScores {
         }
     }
     NeuralDecisionScores {
-        feature_version: FeatureVersion::V3,
+        feature_version,
         discard_logits,
         claim_logits,
         self_kong_logits,
@@ -250,7 +326,20 @@ pub fn connect_unix_socket(
     max_batch: usize,
     active_workers: usize,
 ) -> Result<(), String> {
+    connect_unix_socket_with_version(socket_path, max_batch, active_workers, FeatureVersion::V3)
+}
+
+pub fn connect_unix_socket_with_version(
+    socket_path: &Path,
+    max_batch: usize,
+    active_workers: usize,
+    feature_version: FeatureVersion,
+) -> Result<(), String> {
     let mut stream = open_infer_stream(socket_path)?;
+    let item_bytes = match feature_version {
+        FeatureVersion::V4 => WIRE_ITEM_BYTES_V4,
+        _ => WIRE_ITEM_BYTES_V3,
+    };
 
     let client = Arc::new(BatchInferClient {
         state: Mutex::new(QueueState {
@@ -259,6 +348,7 @@ pub fn connect_unix_socket(
         }),
         cv: Condvar::new(),
         max_batch: max_batch.max(1),
+        feature_version,
         active_workers: AtomicUsize::new(active_workers.max(1)),
         total_calls: AtomicUsize::new(0),
         total_batches: AtomicUsize::new(0),
@@ -269,7 +359,7 @@ pub fn connect_unix_socket(
     let handle = thread::Builder::new()
         .name("gpu-batch-infer".to_string())
         .spawn(move || {
-            let mut req_buf = Vec::<u8>::with_capacity(8 + client_bg.max_batch * WIRE_ITEM_BYTES);
+            let mut req_buf = Vec::<u8>::with_capacity(8 + client_bg.max_batch * item_bytes);
             let mut resp_buf = Vec::<u8>::with_capacity(client_bg.max_batch * WIRE_RESP_FLOATS * 4);
             let max_coalesce = Duration::from_micros(250);
 
@@ -352,7 +442,10 @@ pub fn connect_unix_socket(
                     client_bg.total_batches.fetch_add(1, Ordering::Relaxed);
                     for (i, r) in reqs.into_iter().enumerate() {
                         let start = i * WIRE_RESP_FLOATS * 4;
-                        let scores = unpack_scores(&resp_buf[start..start + WIRE_RESP_FLOATS * 4]);
+                        let scores = unpack_scores(
+                            &resp_buf[start..start + WIRE_RESP_FLOATS * 4],
+                            client_bg.feature_version,
+                        );
                         r.reply.deliver(Some(scores));
                     }
                 }
@@ -417,7 +510,10 @@ pub(crate) fn infer_via_gpu_client(
         .read()
         .expect("global client lock poisoned")
         .clone()?;
-    let payload = pack_features_v3(features)?;
+    let payload = match client.feature_version {
+        FeatureVersion::V4 => pack_features_v4(features)?,
+        _ => pack_features_v3(features)?,
+    };
     THREAD_REPLY_SLOT.with(|slot| {
         slot.reset();
         {

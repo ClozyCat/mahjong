@@ -6,6 +6,7 @@ pub mod neural;
 pub mod policy;
 
 pub use context::BotAction;
+pub use features::FeatureVersion;
 pub(crate) use policy::bot_policy_config_from_env;
 pub use policy::{
     choose_active_turn_action, choose_active_turn_action_with_config, choose_claim_action,

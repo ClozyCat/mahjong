@@ -271,6 +271,7 @@ function createOptimisticDiscard(
     tileCode: tile.tile_key,
     seatIndex: localSeat,
     actionType,
+    isTsumogiri: pendingAction.drawn_tile_id === tileId,
     actionEffectKey: `optimistic-${actionType}:${tileId}:${Date.now()}`,
     requestedAt: new Date().toISOString(),
   };

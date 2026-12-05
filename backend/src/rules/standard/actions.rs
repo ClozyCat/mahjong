@@ -167,7 +167,7 @@ fn tile_discarded_event(seat_index: usize, tile: &Tile) -> GameEvent {
     }
 }
 
-fn tile_discarded_message(seat_index: usize, tile: &Tile) -> Value {
+fn tile_discarded_message(seat_index: usize, tile: &Tile, is_tsumogiri: bool) -> Value {
     round_event_message(
         "tile_discarded",
         json!({
@@ -175,6 +175,7 @@ fn tile_discarded_message(seat_index: usize, tile: &Tile) -> Value {
             "seat": seat_index,
             "tile_id": tile.tile_id,
             "tile_key": tile.tile_key,
+            "is_tsumogiri": is_tsumogiri,
         }),
     )
 }
@@ -407,7 +408,7 @@ fn apply_discard_to_round(
     round: &mut RoundState,
     seat_index: usize,
     discarded_tile: &Tile,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let is_tsumogiri = matches!(
         round.last_action_context.kind.as_str(),
         "draw" | "replacement_draw"
@@ -417,13 +418,18 @@ fn apply_discard_to_round(
     if removed_tile.tile_id != discarded_tile.tile_id {
         return Err("invalid_action".to_string());
     }
-    round_player_mut(round, seat_index)?
-        .discards
-        .push(discarded_tile.clone());
+    let discards_after = {
+        let player = round_player_mut(round, seat_index)?;
+        player.discards.push(discarded_tile.clone());
+        player.discards.len()
+    };
     round.discard_history.push(DiscardEventState {
         seat_index,
         tile_key: discarded_tile.tile_key.clone(),
     });
+    round
+        .score_trackers
+        .record_discard_tsumogiri(seat_index, discards_after, is_tsumogiri);
     round.score_trackers.table_events.push(TableEventState {
         seat_index,
         tile_key: discarded_tile.tile_key.clone(),
@@ -434,7 +440,7 @@ fn apply_discard_to_round(
         },
     });
     round.last_discard = Some(discarded_tile.clone());
-    Ok(())
+    Ok(is_tsumogiri)
 }
 
 fn apply_discard_continuation_to_round(
@@ -638,7 +644,8 @@ pub fn apply_discard_action_output(
     let mut simulated = room.clone();
     update_room_state(&mut simulated, |state| {
         let round = round_state_mut(state)?;
-        apply_discard_to_round(round, seat_index, &discarded_tile)
+        apply_discard_to_round(round, seat_index, &discarded_tile)?;
+        Ok(())
     })?;
 
     let previous_was_last_live_tile = round.last_action_context.was_last_live_tile;
@@ -655,9 +662,10 @@ pub fn apply_discard_action_output(
         claim_window,
         previous_was_last_live_tile,
     )?;
+    let mut is_tsumogiri = false;
     update_room_state(room, |state| {
         let round = round_state_mut(state)?;
-        apply_discard_to_round(round, seat_index, &plan.discarded_tile)?;
+        is_tsumogiri = apply_discard_to_round(round, seat_index, &plan.discarded_tile)?;
         if discard_response_locked {
             consume_discard_response_lock(round, seat_index);
         }
@@ -665,7 +673,8 @@ pub fn apply_discard_action_output(
     })?;
     if plan.continuation.needs_exhaustive_draw {
         sync_pending_timeout_for_value_room(room);
-        let discard_message = tile_discarded_message(seat_index, &plan.discarded_tile);
+        let discard_message =
+            tile_discarded_message(seat_index, &plan.discarded_tile, is_tsumogiri);
         let settlement_output = settle_exhaustive_draw_output(room);
         let mut events = vec![tile_discarded_event(seat_index, &plan.discarded_tile)];
         events.extend(settlement_output.events);
@@ -699,7 +708,11 @@ pub fn apply_discard_action_output(
     sync_pending_timeout_for_value_room(room);
     Ok(EngineOutput::new(
         vec![tile_discarded_event(seat_index, &plan.discarded_tile)],
-        vec![tile_discarded_message(seat_index, &plan.discarded_tile)],
+        vec![tile_discarded_message(
+            seat_index,
+            &plan.discarded_tile,
+            is_tsumogiri,
+        )],
     ))
 }
 
@@ -759,15 +772,17 @@ pub fn apply_discard_action_output_in_room_state(
         claim_window,
         previous_was_last_live_tile,
     )?;
-    {
+    let is_tsumogiri = {
         let round = round_state_mut(room)?;
-        apply_discard_to_round(round, seat_index, &plan.discarded_tile)?;
+        let flag = apply_discard_to_round(round, seat_index, &plan.discarded_tile)?;
         if discard_response_locked {
             consume_discard_response_lock(round, seat_index);
         }
-    }
+        flag
+    };
     if plan.continuation.needs_exhaustive_draw {
-        let discard_message = tile_discarded_message(seat_index, &plan.discarded_tile);
+        let discard_message =
+            tile_discarded_message(seat_index, &plan.discarded_tile, is_tsumogiri);
         let settlement_output = settle_exhaustive_draw_output_in_room_state(room);
         let mut events = vec![tile_discarded_event(seat_index, &plan.discarded_tile)];
         events.extend(settlement_output.events);
@@ -800,7 +815,11 @@ pub fn apply_discard_action_output_in_room_state(
     sync_pending_timeout_in_room_state(room);
     Ok(EngineOutput::new(
         vec![tile_discarded_event(seat_index, &plan.discarded_tile)],
-        vec![tile_discarded_message(seat_index, &plan.discarded_tile)],
+        vec![tile_discarded_message(
+            seat_index,
+            &plan.discarded_tile,
+            is_tsumogiri,
+        )],
     ))
 }
 
@@ -2123,7 +2142,14 @@ fn apply_selected_claim_plan_to_round(
     for tile_id in &plan.consumed_tile_ids {
         remove_player_concealed_tile(round, seat_index, tile_id)?;
     }
-    round_player_mut(round, plan.discarder_seat)?.discards.pop();
+    let remaining_discards = {
+        let discarder = round_player_mut(round, plan.discarder_seat)?;
+        discarder.discards.pop();
+        discarder.discards.len()
+    };
+    round
+        .score_trackers
+        .pop_claimed_discard_tsumogiri(plan.discarder_seat, remaining_discards);
     {
         let player = round_player_mut(round, seat_index)?;
         player.melds.push(plan.meld.clone());
@@ -2891,5 +2917,55 @@ mod tests {
         );
         assert_eq!(room.phase, "settlement");
         assert!(room.pending_timeout.is_none());
+    }
+
+    #[test]
+    fn discard_records_tsumogiri_in_ws_event_and_room_snapshot() {
+        let mut room = discard_action_room();
+        let round = room.round_state.as_mut().expect("round should exist");
+        round.players[0].concealed_tiles = vec![suit("w5", "w5#old"), suit("w5", "w5#drawn")];
+        round.last_action_context = LastActionContext {
+            kind: "draw".to_string(),
+            seat: 0,
+            tile_id: Some("w5#drawn".to_string()),
+            ..Default::default()
+        };
+
+        let output = apply_discard_action_output_in_room_state(&mut room, 0, "w5#drawn")
+            .expect("tsumogiri discard should succeed");
+        assert_eq!(output.emitted_messages[0]["payload"]["event"]["is_tsumogiri"], true);
+
+        let snapshot = crate::projection::room_snapshot::room_snapshot_message(
+            &room,
+            0,
+            &crate::projection::SeatProjectionSupport::default(),
+        );
+        assert_eq!(
+            snapshot["payload"]["private_state"]["players"][0]["discard_is_tsumogiri"],
+            serde_json::json!([true])
+        );
+
+        let mut room2 = discard_action_room();
+        let round2 = room2.round_state.as_mut().expect("round should exist");
+        round2.players[0].concealed_tiles = vec![suit("w5", "w5#old"), suit("w5", "w5#drawn")];
+        round2.last_action_context = LastActionContext {
+            kind: "draw".to_string(),
+            seat: 0,
+            tile_id: Some("w5#drawn".to_string()),
+            ..Default::default()
+        };
+        let output2 = apply_discard_action_output_in_room_state(&mut room2, 0, "w5#old")
+            .expect("hand-cut discard should succeed");
+        assert_eq!(output2.emitted_messages[0]["payload"]["event"]["is_tsumogiri"], false);
+
+        let snapshot2 = crate::projection::room_snapshot::room_snapshot_message(
+            &room2,
+            0,
+            &crate::projection::SeatProjectionSupport::default(),
+        );
+        assert_eq!(
+            snapshot2["payload"]["private_state"]["players"][0]["discard_is_tsumogiri"],
+            serde_json::json!([false])
+        );
     }
 }

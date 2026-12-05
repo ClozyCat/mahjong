@@ -69,6 +69,7 @@ function withPlayerColorSlots(players: TableStagePlayer[], colorSlotsByPlayer: M
 
 interface TableStageProps {
   discards: Record<Seat, string[]>;
+  discardIsTsumogiri?: Record<Seat, boolean[]>;
   selectedTileCode?: string | null;
   activeSeat: Seat;
   actionIndicatorSeat?: Seat | null;
@@ -139,6 +140,7 @@ interface TableStageProps {
 
 export function TableStage({
   discards,
+  discardIsTsumogiri,
   selectedTileCode = null,
   activeSeat,
   actionIndicatorSeat = null,
@@ -322,6 +324,7 @@ export function TableStage({
               key={`seat-zone-${seatScene.seat}`}
               scene={seatScene}
               discards={discards[seatScene.seat]}
+              discardIsTsumogiri={discardIsTsumogiri?.[seatScene.seat]}
               activeSeat={activeSeat}
               lastDiscardSeat={lastDiscardSeat}
               selectedTileCode={selectedTileCode}
@@ -346,6 +349,7 @@ export function TableStage({
           />
           <MotionLayer
             discards={discards}
+            discardIsTsumogiri={discardIsTsumogiri}
             selectedTileCode={selectedTileCode}
             lastDiscard={lastDiscard}
             lastDiscardSeat={lastDiscardSeat}

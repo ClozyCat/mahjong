@@ -12,6 +12,7 @@ import { SETTLEMENT_CALLOUT_DURATION_CSS, SETTLEMENT_CALLOUT_LINGER_MS } from '.
 
 interface MotionLayerProps {
   discards: Record<Seat, string[]>;
+  discardIsTsumogiri?: Record<Seat, boolean[]>;
   selectedTileCode?: string | null;
   lastDiscard: string | null;
   lastDiscardSeat?: Seat | null;
@@ -177,6 +178,7 @@ function findLastDiscardPosition(
 
 export const MotionLayer = memo(function MotionLayer({
   discards,
+  discardIsTsumogiri,
   selectedTileCode = null,
   lastDiscard,
   lastDiscardSeat = null,
@@ -450,6 +452,11 @@ export const MotionLayer = memo(function MotionLayer({
             code={spotlightTile}
             variant="discard"
             isLastDiscard
+            isTsumogiri={Boolean(
+              spotlightSeat &&
+                lastDiscardPosition &&
+                discardIsTsumogiri?.[spotlightSeat]?.[lastDiscardPosition.index],
+            )}
             relatedTileCode={selectedTileCode}
             className="table-stage__spotlight-tile"
           />

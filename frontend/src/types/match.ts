@@ -185,6 +185,7 @@ export interface PrivatePlayerState {
   display_melds?: DisplayMeldView[];
   flowers: string[];
   discards: string[];
+  discard_is_tsumogiri?: boolean[];
   selected_multiplier?: number;
 }
 
@@ -487,6 +488,7 @@ export interface OptimisticDiscardState {
   tileCode: string;
   seatIndex: number;
   actionType: 'discard' | 'ready_hand';
+  isTsumogiri?: boolean;
   actionEffectKey: string;
   requestedAt: string;
 }
@@ -794,6 +796,7 @@ export interface BattleViewModel {
   waitingControls: WaitingControls | null;
   tableSettings: TableSettingsView;
   discards: Record<Seat, string[]>;
+  discardIsTsumogiri?: Record<Seat, boolean[]>;
   selectedTileCode?: string | null;
   localHand: LocalTileView[];
   handInsight: HandInsightView | null;

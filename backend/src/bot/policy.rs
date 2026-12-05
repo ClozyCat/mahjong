@@ -1,6 +1,7 @@
 use super::context::*;
 use super::features::{
-    BotFeaturesV2, FeatureVersion, discard_event_feature_count_v2, discard_sequence_length_v2,
+    BotFeaturesV2, EVENT_FEATURE_COUNT_V4, EVENT_SEQUENCE_LENGTH_V4, FeatureVersion,
+    discard_event_feature_count_v2, discard_sequence_length_v2,
 };
 use super::neural::{NeuralDecisionScores, RankedClaimScore, RankedTileScore};
 use crate::bot::action_space::{CLAIM_ACTION_COUNT, SELF_KONG_ACTION_COUNT};
@@ -470,21 +471,66 @@ fn choose_random_action(actions: Vec<BotAction>, rng: Option<&mut StdRng>) -> Op
 #[derive(Clone, Debug)]
 pub struct PpoTraceStep {
     pub seat_index: usize,
+    pub feature_version: FeatureVersion,
     /// 0 = discard (34), 1 = claim (7), 2 = self_kong (3)
     pub head_type: u8,
     pub tile_planes_u8: Vec<u8>,
+    pub tactical_planes_u16: Vec<u16>,
     pub scalar_features: Vec<f32>,
-    pub discard_seq_compact: [u8; 96],
+    pub discard_seq_compact: Vec<u8>,
     pub legal_mask: [u8; TILE_KIND_COUNT],
     pub action_idx: u8,
     pub old_log_prob: f32,
     pub value_pred: f32,
 }
 
-fn compact_discard_sequence_from_features(features: &BotFeaturesV2) -> [u8; 96] {
+fn compact_discard_sequence_from_features(features: &BotFeaturesV2) -> Vec<u8> {
+    if features.feature_version == FeatureVersion::V4 {
+        let seq_len = EVENT_SEQUENCE_LENGTH_V4;
+        let event_dim = EVENT_FEATURE_COUNT_V4;
+        let mut out = vec![0_u8; seq_len * 4];
+        for slot in 0..seq_len {
+            let base = slot * event_dim;
+            if base + event_dim > features.discard_sequence.len() {
+                break;
+            }
+            let slice = &features.discard_sequence[base..base + event_dim];
+            if slice[47] <= 0.5 {
+                continue;
+            }
+            let mut tile_code = 0_u8;
+            for t in 0..TILE_KIND_COUNT {
+                if slice[t] > 0.5 {
+                    tile_code = (t + 1) as u8;
+                    break;
+                }
+            }
+            let mut seat_code = 0_u8;
+            for s in 0..4 {
+                if slice[TILE_KIND_COUNT + s] > 0.5 {
+                    seat_code = (s + 1) as u8;
+                    break;
+                }
+            }
+            let mut kind_code = 0_u8;
+            for k in 0..7 {
+                if slice[38 + k] > 0.5 {
+                    kind_code = (k + 1) as u8;
+                    break;
+                }
+            }
+            let latest = if slice[46] > 0.5 { 1_u8 } else { 0_u8 };
+            out[slot * 4] = tile_code;
+            out[slot * 4 + 1] = seat_code;
+            out[slot * 4 + 2] = kind_code;
+            out[slot * 4 + 3] = latest;
+        }
+        return out;
+    }
+
     let seq_len = discard_sequence_length_v2();
     let event_dim = discard_event_feature_count_v2();
-    let mut out = [0_u8; 96];
+    let mut out = vec![0_u8; 96];
     for slot in 0..seq_len.min(32) {
         let base = slot * event_dim;
         if base + event_dim > features.discard_sequence.len() {
@@ -517,6 +563,13 @@ fn quantize_tile_planes_u8(tile_planes: &[f32]) -> Vec<u8> {
     tile_planes
         .iter()
         .map(|&v| (v * 4.0).round().clamp(0.0, 4.0) as u8)
+        .collect()
+}
+
+fn quantize_tactical_planes_u16(tactical_planes: &[f32]) -> Vec<u16> {
+    tactical_planes
+        .iter()
+        .map(|&v| (v * 1000.0).round().clamp(0.0, 1000.0) as u16)
         .collect()
 }
 
@@ -574,17 +627,33 @@ fn build_ppo_trace_step<const N: usize>(
     old_log_prob: f32,
     value_pred: f32,
 ) -> Option<PpoTraceStep> {
-    if features.feature_version != FeatureVersion::V3 {
+    if features.feature_version != FeatureVersion::V3
+        && features.feature_version != FeatureVersion::V4
+    {
         return None;
     }
     let mut legal_mask = [0_u8; TILE_KIND_COUNT];
     for i in 0..N.min(TILE_KIND_COUNT) {
         legal_mask[i] = u8::from(mask[i]);
     }
+    let (tile_planes_u8, tactical_planes_u16) = if features.feature_version == FeatureVersion::V4 {
+        let split = 30 * TILE_KIND_COUNT;
+        if features.tile_planes.len() != 34 * TILE_KIND_COUNT {
+            return None;
+        }
+        (
+            quantize_tile_planes_u8(&features.tile_planes[..split]),
+            quantize_tactical_planes_u16(&features.tile_planes[split..]),
+        )
+    } else {
+        (quantize_tile_planes_u8(&features.tile_planes), Vec::new())
+    };
     Some(PpoTraceStep {
         seat_index,
+        feature_version: features.feature_version,
         head_type,
-        tile_planes_u8: quantize_tile_planes_u8(&features.tile_planes),
+        tile_planes_u8,
+        tactical_planes_u16,
         scalar_features: features.scalar_features.clone(),
         discard_seq_compact: compact_discard_sequence_from_features(features),
         legal_mask,
@@ -682,12 +751,7 @@ pub(crate) fn choose_active_turn_for_ppo(
         }
     }
     let tile_key = tile_key_for_index(tile_idx);
-    let tile_id = context
-        .player
-        .concealed_tiles
-        .iter()
-        .find(|tile| !tile.is_flower && tile.tile_key == tile_key)
-        .map(|tile| tile.tile_id.clone())?;
+    let tile_id = resolve_discard_tile_id(context, tile_key)?;
     Some((
         BotAction {
             seat_index: context.seat_index,
@@ -871,12 +935,7 @@ fn sample_neural_discard_action(
     let tile_index =
         sample_masked_index(&discard_logits, &features.discard_mask, temperature, rng)?;
     let tile_key = tile_key_for_index(tile_index);
-    let tile_id = context
-        .player
-        .concealed_tiles
-        .iter()
-        .find(|tile| !tile.is_flower && tile.tile_key == tile_key)
-        .map(|tile| tile.tile_id.clone())?;
+    let tile_id = resolve_discard_tile_id(context, tile_key)?;
     Some(BotAction {
         seat_index: context.seat_index,
         action_type: "discard".to_string(),
@@ -1015,6 +1074,27 @@ fn select_neural_only_discard_action(
     })
 }
 
+/// Prefer the freshly drawn tile's `tile_id` when discarding a tile kind that matches it,
+/// so bots perform natural tsumogiri (摸切) instead of telegraphing fake hand-cuts (空切).
+fn resolve_discard_tile_id(context: &BotContext, tile_key: &str) -> Option<String> {
+    if let Some(drawn_id) = context.drawn_tile_id.as_deref() {
+        if let Some(drawn) = context
+            .player
+            .concealed_tiles
+            .iter()
+            .find(|tile| !tile.is_flower && tile.tile_id == drawn_id && tile.tile_key == tile_key)
+        {
+            return Some(drawn.tile_id.clone());
+        }
+    }
+    context
+        .player
+        .concealed_tiles
+        .iter()
+        .find(|tile| !tile.is_flower && tile.tile_key == tile_key)
+        .map(|tile| tile.tile_id.clone())
+}
+
 fn rank_masked_discards_with_features(
     context: &BotContext,
     features: &BotFeaturesV2,
@@ -1032,13 +1112,7 @@ fn rank_masked_discards_with_features(
         if !features.discard_mask[index] {
             continue;
         }
-        let Some(tile_id) = context
-            .player
-            .concealed_tiles
-            .iter()
-            .find(|candidate| !candidate.is_flower && candidate.tile_key == tile.tile_key)
-            .map(|candidate| candidate.tile_id.clone())
-        else {
+        let Some(tile_id) = resolve_discard_tile_id(context, &tile.tile_key) else {
             continue;
         };
         scores.push(RankedTileScore {
@@ -1061,8 +1135,10 @@ pub(crate) fn risk_adjusted_discard_logits(
     risk_config: Option<&RiskConfig>,
 ) -> [f32; TILE_KIND_COUNT] {
     let mut risk_config = risk_config.copied().unwrap_or_default();
-    if scores.feature_version == crate::bot::features::FeatureVersion::V3
-        && (risk_config.value_scale - NEURAL_DISCARD_VALUE_SCALE).abs() < 1e-6
+    if matches!(
+        scores.feature_version,
+        crate::bot::features::FeatureVersion::V3 | crate::bot::features::FeatureVersion::V4
+    ) && (risk_config.value_scale - NEURAL_DISCARD_VALUE_SCALE).abs() < 1e-6
     {
         risk_config.value_scale = NEURAL_DISCARD_VALUE_SCALE_V3;
     }
@@ -1706,5 +1782,37 @@ mod tests {
         let selected = sample_masked_index(&logits, &mask, 1.0, &mut rng);
 
         assert!(selected.is_some());
+    }
+
+    #[test]
+    fn resolve_discard_tile_id_prefers_drawn_tile_for_matching_key() {
+        let mut context = base_context();
+        context.player.concealed_tiles = vec![
+            BotTileView {
+                tile_id: "w5#old".to_string(),
+                tile_key: "w5".to_string(),
+                is_flower: false,
+            },
+            BotTileView {
+                tile_id: "t1#hand".to_string(),
+                tile_key: "t1".to_string(),
+                is_flower: false,
+            },
+            BotTileView {
+                tile_id: "w5#drawn".to_string(),
+                tile_key: "w5".to_string(),
+                is_flower: false,
+            },
+        ];
+        context.drawn_tile_id = Some("w5#drawn".to_string());
+
+        assert_eq!(
+            resolve_discard_tile_id(&context, "w5").as_deref(),
+            Some("w5#drawn")
+        );
+        assert_eq!(
+            resolve_discard_tile_id(&context, "t1").as_deref(),
+            Some("t1#hand")
+        );
     }
 }

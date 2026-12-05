@@ -110,7 +110,7 @@ pub(crate) fn neural_decision_scores_for_context(
 pub(crate) fn model_feature_version(model_path: Option<&Path>) -> FeatureVersion {
     if let Some(path) = model_path {
         if super::batch_infer::parse_gpu_model_id(path).is_some() {
-            return FeatureVersion::V3;
+            return super::batch_infer::active_feature_version();
         }
     }
     let resolved = model_path

@@ -29,7 +29,7 @@ const GLOBAL_TILE_PLANE_COUNT: usize = 40;
 const GLOBAL_SCALAR_FEATURE_COUNT: usize = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FeatureVersion {
+pub enum FeatureVersion {
     V2,
     V3,
     V4,
