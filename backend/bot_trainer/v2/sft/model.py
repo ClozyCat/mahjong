@@ -489,7 +489,7 @@ if nn is not None:
             }
 
     class PreLNTransformerBlock(nn.Module):
-        """ONNX-clean Pre-LN Transformer encoder block with explicit additive attention bias."""
+        """SDPA-accelerated, ONNX-clean Pre-LN Transformer encoder block."""
 
         def __init__(
             self,
@@ -499,13 +499,14 @@ if nn is not None:
             dropout: float = 0.05,
         ) -> None:
             super().__init__()
+            self.d_model = d_model
+            self.num_heads = num_heads
+            self.head_dim = d_model // num_heads
+            self.dropout = dropout
             self.norm1 = nn.LayerNorm(d_model)
-            self.attn = nn.MultiheadAttention(
-                d_model,
-                num_heads,
-                dropout=dropout,
-                batch_first=True,
-            )
+            self.qkv_proj = nn.Linear(d_model, d_model * 3)
+            self.out_proj = nn.Linear(d_model, d_model)
+            self.out_drop = nn.Dropout(dropout)
             self.norm2 = nn.LayerNorm(d_model)
             self.ffn = nn.Sequential(
                 nn.Linear(d_model, dim_feedforward),
@@ -516,15 +517,22 @@ if nn is not None:
             )
 
         def forward(self, x: torch.Tensor, attn_bias: torch.Tensor) -> torch.Tensor:
+            bsz, seq_len, _ = x.shape
             normed = self.norm1(x)
-            attended, _ = self.attn(
-                normed,
-                normed,
-                normed,
-                attn_mask=attn_bias,
-                need_weights=False,
+            qkv = self.qkv_proj(normed).view(bsz, seq_len, 3, self.num_heads, self.head_dim)
+            q, k, v = qkv.unbind(dim=2)
+            q = q.transpose(1, 2)  # [B, H, L, D]
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            attended = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_bias.to(dtype=q.dtype),
+                dropout_p=self.dropout if self.training else 0.0,
             )
-            x = x + attended
+            attended = attended.transpose(1, 2).reshape(bsz, seq_len, self.d_model)
+            x = x + self.out_drop(self.out_proj(attended))
             x = x + self.ffn(self.norm2(x))
             return x
 
@@ -579,16 +587,10 @@ if nn is not None:
             cls = self.cls_token.expand(bsz, 1, -1)
             x = torch.cat([tokens, cls], dim=1) + self.pos_embed[:, : seq_len + 1, :]
 
-            # Additive mask [B * num_heads, L+1, L+1]: cls token is always visible -> never NaN on empty turn 0.
+            # Broadcastable additive mask [B, 1, 1, L+1] for fused SDPA; cls token is always visible.
             ones = torch.ones((bsz, 1), dtype=active.dtype, device=active.device)
             key_valid = torch.cat([active, ones], dim=1)  # [B, L+1]
-            key_bias = (1.0 - key_valid) * -1e4  # [B, L+1]
-            attn_bias = (
-                key_bias.unsqueeze(1)
-                .unsqueeze(2)
-                .expand(bsz, self.num_heads, seq_len + 1, seq_len + 1)
-                .reshape(bsz * self.num_heads, seq_len + 1, seq_len + 1)
-            )
+            attn_bias = ((1.0 - key_valid) * -1e4).unsqueeze(1).unsqueeze(2)  # [B, 1, 1, L+1]
 
             for layer in self.layers:
                 x = layer(x, attn_bias)
