@@ -18,6 +18,8 @@ pub use player::{
 pub use room::RoomState;
 pub use round::{
     DiscardEventState, KongTrackerEntry, RoundScoreTrackers, RoundState, RuleRuntimeState,
+    TABLE_EVENT_ADD_KONG, TABLE_EVENT_CHOW, TABLE_EVENT_CONCEALED_KONG, TABLE_EVENT_EXPOSED_KONG,
+    TABLE_EVENT_HAND_CUT, TABLE_EVENT_PUNG, TABLE_EVENT_TSUMOGIRI, TableEventState,
 };
 pub use settlement::{
     RoundSettlement, SettlementFanBreakdownEntry, SettlementKongScoreDetailEntry,

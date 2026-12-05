@@ -51,10 +51,50 @@ impl RoundState {
     }
 }
 
+pub const TABLE_EVENT_HAND_CUT: u8 = 1;
+pub const TABLE_EVENT_TSUMOGIRI: u8 = 2;
+pub const TABLE_EVENT_CHOW: u8 = 3;
+pub const TABLE_EVENT_PUNG: u8 = 4;
+pub const TABLE_EVENT_EXPOSED_KONG: u8 = 5;
+pub const TABLE_EVENT_ADD_KONG: u8 = 6;
+pub const TABLE_EVENT_CONCEALED_KONG: u8 = 7;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TableEventState {
+    pub seat_index: Seat,
+    pub tile_key: TileKey,
+    pub event_kind: u8,
+}
+
+impl TableEventState {
+    fn from_value(value: &Value) -> Self {
+        Self {
+            seat_index: value
+                .get("seat_index")
+                .and_then(Value::as_u64)
+                .map(|v| v as Seat)
+                .unwrap_or(0),
+            tile_key: value
+                .get("tile_key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            event_kind: value
+                .get("event_kind")
+                .and_then(Value::as_u64)
+                .map(|v| v as u8)
+                .unwrap_or(TABLE_EVENT_HAND_CUT),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RoundScoreTrackers {
     pub kong_entries: Vec<KongTrackerEntry>,
+    #[serde(default)]
+    pub table_events: Vec<TableEventState>,
 }
 
 impl RoundScoreTrackers {
@@ -72,7 +112,20 @@ impl RoundScoreTrackers {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        Self { kong_entries }
+        let table_events = value
+            .get("table_events")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(TableEventState::from_value)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Self {
+            kong_entries,
+            table_events,
+        }
     }
 }
 

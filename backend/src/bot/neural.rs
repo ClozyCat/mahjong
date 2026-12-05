@@ -8,7 +8,7 @@ use super::context::BotTileView;
 use super::features::encode_bot_context_v2;
 use super::features::{
     BotFeaturesV2, FeatureVersion, discard_event_feature_count_v2, discard_sequence_length_v2,
-    encode_bot_context_for_version, tile_plane_count_v3,
+    encode_bot_context_for_version, tile_plane_count_v3, tile_plane_count_v4,
 };
 use ort::{session::Session, value::Tensor};
 use std::{
@@ -135,7 +135,9 @@ fn detect_feature_version_from_manifest(model_path: &Path) -> FeatureVersion {
         .and_then(|cfg| cfg.get("tile_plane_count"))
         .and_then(|v| v.as_u64())
         .unwrap_or(10) as usize;
-    if tile_planes == tile_plane_count_v3() {
+    if tile_planes == tile_plane_count_v4() {
+        FeatureVersion::V4
+    } else if tile_planes == tile_plane_count_v3() {
         FeatureVersion::V3
     } else {
         FeatureVersion::V2
@@ -386,6 +388,8 @@ fn run_session(session: &mut Session, features: BotFeaturesV2) -> Result<NeuralD
         feature_version,
         tile_plane_count,
         scalar_feature_count,
+        sequence_length,
+        sequence_feature_count,
         tile_planes,
         scalar_features,
         discard_sequence,
@@ -398,11 +402,7 @@ fn run_session(session: &mut Session, features: BotFeaturesV2) -> Result<NeuralD
     let scalar_features =
         Tensor::from_array(([1_usize, scalar_feature_count], scalar_features)).map_err(|_| ())?;
     let discard_sequence = Tensor::from_array((
-        [
-            1_usize,
-            discard_sequence_length_v2(),
-            discard_event_feature_count_v2(),
-        ],
+        [1_usize, sequence_length, sequence_feature_count],
         discard_sequence,
     ))
     .map_err(|_| ())?;
@@ -701,6 +701,7 @@ mod tests {
             opponent_discards_by_seat: vec![vec![], vec![], vec![], vec![]],
             opponent_melds_by_seat: vec![vec![], vec![], vec![], vec![]],
             discard_history: Vec::new(),
+            table_events: Vec::new(),
             kong_entries: Vec::new(),
             player: BotPlayerView {
                 concealed_tiles: Vec::new(),

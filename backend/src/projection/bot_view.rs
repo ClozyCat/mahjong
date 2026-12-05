@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::core::state::RoomState;
+use crate::core::state::{RoomState, TABLE_EVENT_CONCEALED_KONG};
 use crate::room_scoring::RoomScoringCache;
 use crate::rules::scoring::KongEntry as ScoringKongEntry;
 #[cfg(not(test))]
@@ -34,6 +34,13 @@ pub struct BotDiscardEventView {
     pub tile_key: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotTableEventView {
+    pub seat_index: usize,
+    pub tile_key: String,
+    pub event_kind: u8,
+}
+
 #[derive(Clone)]
 pub struct BotPlayerView {
     pub concealed_tiles: Vec<BotTileView>,
@@ -55,6 +62,7 @@ pub struct BotContextView {
     pub opponent_discards_by_seat: Vec<Vec<String>>,
     pub opponent_melds_by_seat: Vec<Vec<Vec<String>>>,
     pub discard_history: Vec<BotDiscardEventView>,
+    pub table_events: Vec<BotTableEventView>,
     pub kong_entries: Vec<ScoringKongEntry>,
     pub player: BotPlayerView,
     pub restricted_discard_tile_key: Option<String>,
@@ -91,6 +99,22 @@ pub fn build_bot_context_view(
             .map(|event| BotDiscardEventView {
                 seat_index: event.seat_index,
                 tile_key: event.tile_key.clone(),
+            })
+            .collect(),
+        table_events: cache
+            .table_events
+            .iter()
+            .map(|event| BotTableEventView {
+                seat_index: event.seat_index,
+                // Never leak an opponent's concealed kong tile identity to other seats.
+                tile_key: if event.event_kind == TABLE_EVENT_CONCEALED_KONG
+                    && event.seat_index != seat_index
+                {
+                    String::new()
+                } else {
+                    event.tile_key.clone()
+                },
+                event_kind: event.event_kind,
             })
             .collect(),
         kong_entries: cache.kong_entries.clone(),

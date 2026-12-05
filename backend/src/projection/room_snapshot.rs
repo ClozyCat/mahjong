@@ -1557,6 +1557,7 @@ mod tests {
                         payer_seats: vec![0, 2, 3],
                         tile_key: Some("t5".to_string()),
                     }],
+                    table_events: Vec::new(),
                 },
                 ..Default::default()
             }),

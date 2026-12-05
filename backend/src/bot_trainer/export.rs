@@ -327,7 +327,7 @@ pub fn split_for_match_id(match_id: &str) -> DatasetSplit {
 
 pub fn export_metadata() -> BotDatasetMetadata {
     BotDatasetMetadata {
-        schema_version: 8,
+        schema_version: 9,
         tile_keys: TILE_KEYS.iter().map(|value| (*value).to_string()).collect(),
         decision_kinds: ["active_turn", "claim_window", "rob_kong"]
             .into_iter()
@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn metadata_contains_v8_model_outputs() {
         let metadata = export_metadata();
-        assert_eq!(metadata.schema_version, 8);
+        assert_eq!(metadata.schema_version, 9);
         assert!(
             metadata
                 .model_outputs
@@ -618,6 +618,9 @@ mod tests {
                 opponent_melds_by_seat: vec![vec![], vec![], vec![], vec![]],
                 opponent_meld_open_flags_by_seat: vec![vec![], vec![], vec![], vec![]],
                 discard_history: vec![],
+                table_events: vec![],
+                tactical_entries_v4: vec![],
+                self_tenpai_reachable: false,
                 player: crate::bot_trainer::replay::SerializableBotPlayer {
                     concealed_tiles: vec![],
                     concealed_tile_counts: vec![0; 34],
@@ -647,6 +650,7 @@ mod tests {
             opponent_tenpai_target: vec![0.0; 3],
             opponent_risk_target: vec![vec![0.0; TILE_KEYS.len()]; 3],
             opponent_risk_mask: vec![vec![0.0; TILE_KEYS.len()]; 3],
+            opponent_fan_threat_target: vec![0.0; 3],
         };
 
         assert!(validate_sample(&sample).is_err());

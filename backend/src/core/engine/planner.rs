@@ -139,6 +139,7 @@ pub fn plan_round_start_payload(
         version: 1,
         score_trackers: RoundScoreTrackers {
             kong_entries: Vec::new(),
+            table_events: Vec::new(),
         },
         last_action_context,
         rule_state: RuleRuntimeState::default(),

@@ -25,6 +25,7 @@ from dataset import (
     MahjongDecisionDataset,
     SCALAR_FEATURE_COUNT,
     TILE_PLANE_COUNT,
+    is_v4_metadata,
 )
 from model import ModelConfig, build_model
 from amp_config import AmpConfig, amp_dtype_name, resolve_amp_config
@@ -99,8 +100,15 @@ def main() -> None:
         else None
     )
 
-    model_config = model_config_from_args(args)
+    model_config = model_config_from_args(args, train_dataset.metadata)
     model = build_model(model_config).to(device)
+    param_count = sum(p.numel() for p in model.parameters())
+    print(
+        f"Model arch_version={model_config.arch_version} "
+        f"planes={model_config.tile_plane_count} scalars={model_config.scalar_feature_count} "
+        f"seq={model_config.discard_sequence_length}x{model_config.discard_event_feature_count} "
+        f"params={param_count:,}"
+    )
     if args.resume_checkpoint is not None:
         resumed_epoch, resumed_metrics = load_model_checkpoint(
             args.resume_checkpoint,
@@ -174,6 +182,7 @@ def main() -> None:
             low_sample_weight_scale=args.low_sample_weight_scale,
             early_wall_threshold=args.early_wall_threshold,
             early_wall_scale=args.early_wall_scale,
+            winner_weight_boost=args.winner_weight_boost,
         )
         val_loss_weights = build_loss_weights(
             selection_loss_weights(
@@ -194,6 +203,7 @@ def main() -> None:
             low_sample_weight_scale=1.0,
             early_wall_threshold=0,
             early_wall_scale=1.0,
+            winner_weight_boost=1.0,
         )
         current_lr = optimizer.param_groups[0]["lr"]
         train_metrics = run_epoch(
@@ -202,6 +212,7 @@ def main() -> None:
             epoch_desc=f"Train Epoch {epoch}/{args.epochs}",
             grad_clip_norm=args.grad_clip_norm,
             profile_batches=args.profile_batches,
+            grad_accum_steps=args.grad_accum_steps,
         )
 
         # NaN检测和early stopping
@@ -371,9 +382,23 @@ def parse_args() -> argparse.Namespace:
         help="If >0, active-turn samples with wall tiles remaining at or above this threshold get extra scaling.")
     parser.add_argument("--early-wall-scale", type=float, default=1.0,
         help="Extra multiplier for samples selected by --early-wall-threshold.")
+    parser.add_argument("--arch-version", type=int, choices=(0, 3, 4), default=0,
+        help="Model architecture version: 0=auto from dataset metadata (schema 9 -> v4, schema 8 -> v3).")
+    parser.add_argument("--grad-accum-steps", type=int, default=1,
+        help="Gradient accumulation micro-steps per optimizer step.")
+    parser.add_argument("--winner-weight-boost", type=float, default=1.0,
+        help="Optional policy-head sample weight multiplier for winning (value_target > 0) trajectories.")
     return parser.parse_args()
 
-def model_config_from_args(args: argparse.Namespace) -> ModelConfig:
+def model_config_from_args(
+    args: argparse.Namespace,
+    metadata: dict[str, Any] | None = None,
+) -> ModelConfig:
+    arch_version = int(getattr(args, "arch_version", 0))
+    if arch_version == 0:
+        arch_version = 4 if (metadata is not None and is_v4_metadata(metadata)) else 3
+    if arch_version >= 4:
+        return ModelConfig.v4_default()
     return ModelConfig(
         tile_plane_count=TILE_PLANE_COUNT,
         scalar_feature_count=SCALAR_FEATURE_COUNT,
@@ -549,26 +574,36 @@ def run_epoch(
     epoch_desc: str = "",
     grad_clip_norm: float | None = None,
     profile_batches: int = 0,
+    grad_accum_steps: int = 1,
 ) -> dict[str, float]:
     if loader is None:
         return empty_metrics()
 
     is_training = optimizer is not None
+    accum_steps = max(1, int(grad_accum_steps))
     model.train(is_training)
     totals = MetricTotals(device)
 
-    pbar = tqdm(total=len(loader), desc=epoch_desc, leave=False, dynamic_ncols=True)
+    total_batches = len(loader)
+    pbar = tqdm(total=total_batches, desc=epoch_desc, leave=False, dynamic_ncols=True)
     nan_batch_count = 0
     max_nan_batches = 5  # 单个epoch内最多容忍5个NaN batch
+    accum_counter = 0
+
+    if is_training:
+        optimizer.zero_grad(set_to_none=True)
 
     iterator = iter(loader)
     next_batch_started_at = time.perf_counter()
-    for i in range(len(loader)):
+    for i in range(total_batches):
+        should_profile = profile_batches > 0 and i < profile_batches
         batch = next(iterator)
         batch_ready_at = time.perf_counter()
-        synchronize_device(device)
+        if should_profile:
+            synchronize_device(device)
         batch = move_batch(batch, device)
-        synchronize_device(device)
+        if should_profile:
+            synchronize_device(device)
         batch_moved_at = time.perf_counter()
         with torch.set_grad_enabled(is_training):
             with torch.amp.autocast(
@@ -579,46 +614,58 @@ def run_epoch(
                 outputs = forward_model(model, batch)
                 losses = compute_losses(outputs, batch, **(loss_weights or {}))
             loss = losses["loss"]
-            synchronize_device(device)
+            if should_profile:
+                synchronize_device(device)
             forward_done_at = time.perf_counter()
 
             # NaN/Inf检测
             if torch.isnan(loss) or torch.isinf(loss):
                 nan_batch_count += 1
                 print(f"\n⚠️  Batch {i}: NaN/Inf loss detected, skipping batch ({nan_batch_count}/{max_nan_batches})")
+                if is_training:
+                    optimizer.zero_grad(set_to_none=True)
+                    accum_counter = 0
                 if nan_batch_count >= max_nan_batches:
                     print(f"❌ Too many NaN batches in this epoch, stopping epoch early")
                     break
                 continue
 
             if is_training:
-                optimizer.zero_grad(set_to_none=True)
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
+                scaled_loss = loss / float(accum_steps)
+                scaler.scale(scaled_loss).backward()
+                accum_counter += 1
+                is_step_boundary = (accum_counter >= accum_steps) or (i + 1 == total_batches)
+                if is_step_boundary:
+                    scaler.unscale_(optimizer)
 
-                if not gradients_are_finite(model.parameters()):
-                    print(f"\n⚠️  Batch {i}: NaN/Inf gradient detected, skipping batch")
-                    optimizer.zero_grad(set_to_none=True)
-                    scaler.update()
-                    continue
-
-                # 梯度裁剪
-                if grad_clip_norm is not None and grad_clip_norm > 0:
-                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
-
-                    # 检测梯度异常
-                    if not torch.isfinite(grad_norm):
-                        print(f"\n⚠️  Batch {i}: NaN/Inf gradient detected, skipping batch")
+                    if not gradients_are_finite(model.parameters()):
+                        print(f"\n⚠️  Batch {i}: NaN/Inf gradient detected, skipping step")
                         optimizer.zero_grad(set_to_none=True)
-                        scaler.update()  # 必须调用update()重置scaler状态
+                        scaler.update()
+                        accum_counter = 0
                         continue
 
-                    if i % 100 == 0 and grad_norm > grad_clip_norm * 0.8:
-                        pbar.set_postfix({"loss": f"{loss.item():.4f}", "grad_norm": f"{grad_norm:.2f}"})
+                    # 梯度裁剪
+                    if grad_clip_norm is not None and grad_clip_norm > 0:
+                        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
 
-                scaler.step(optimizer)
-                scaler.update()
-                synchronize_device(device)
+                        # 检测梯度异常
+                        if not torch.isfinite(grad_norm):
+                            print(f"\n⚠️  Batch {i}: NaN/Inf gradient detected, skipping step")
+                            optimizer.zero_grad(set_to_none=True)
+                            scaler.update()  # 必须调用update()重置scaler状态
+                            accum_counter = 0
+                            continue
+
+                        if i % 100 == 0 and grad_norm > grad_clip_norm * 0.8:
+                            pbar.set_postfix({"loss": f"{loss.item():.4f}", "grad_norm": f"{grad_norm:.2f}"})
+
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    accum_counter = 0
+                    if should_profile:
+                        synchronize_device(device)
 
         totals.update(outputs, batch, losses)
         step_done_at = time.perf_counter()
@@ -627,7 +674,7 @@ def run_epoch(
             pbar.set_postfix({"loss": f"{loss.item():.4f}"})
         pbar.update(1)
 
-        if profile_batches > 0 and i < profile_batches:
+        if should_profile:
             print_profile_timing(
                 epoch_desc,
                 i,
@@ -692,6 +739,7 @@ def compute_losses(
     low_sample_weight_scale: float = 1.0,
     early_wall_threshold: int = 0,
     early_wall_scale: float = 1.0,
+    winner_weight_boost: float = 1.0,
 ) -> dict[str, torch.Tensor]:
     outputs = sanitize_outputs(outputs)
     sample_weights = sample_weights_for_batch(
@@ -701,6 +749,7 @@ def compute_losses(
         low_sample_weight_scale=low_sample_weight_scale,
         early_wall_threshold=early_wall_threshold,
         early_wall_scale=early_wall_scale,
+        winner_weight_boost=winner_weight_boost,
     )
     discard_loss = masked_cross_entropy(
         outputs["discard_logits"],
@@ -780,6 +829,7 @@ def compute_losses(
 
     opponent_tenpai_loss = torch.tensor(0.0, device=value_loss.device)
     opponent_risk_loss = torch.tensor(0.0, device=value_loss.device)
+    opponent_fan_threat_loss = torch.tensor(0.0, device=value_loss.device)
     if "opponent_tenpai_logits" in outputs and "opponent_risk_logits" in outputs:
         if "opponent_tenpai_target" in batch:
             opponent_tenpai_loss = F.binary_cross_entropy_with_logits(
@@ -798,6 +848,19 @@ def compute_losses(
                     reduction="none",
                 )
                 opponent_risk_loss = bce[risk_masks].mean()
+    if (
+        "opponent_fan_threat" in outputs
+        and "opponent_fan_threat_target" in batch
+        and "opponent_tenpai_target" in batch
+    ):
+        tenpai_mask = batch["opponent_tenpai_target"].float() > 0.5
+        if torch.any(tenpai_mask):
+            opponent_fan_threat_loss = F.huber_loss(
+                outputs["opponent_fan_threat"].float()[tenpai_mask],
+                batch["opponent_fan_threat_target"].float()[tenpai_mask],
+                delta=0.5,
+                reduction="mean",
+            )
 
     loss = (
         discard_loss
@@ -807,7 +870,7 @@ def compute_losses(
         + value_weight * (value_loss + 0.35 * score_bucket_loss)
         + fan_weight * (fan_loss + 0.35 * fan_family_loss)
         + qualifying_fan_weight * qualifying_fan_loss
-        + risk_weight * (opponent_tenpai_loss + opponent_risk_loss)
+        + risk_weight * (opponent_tenpai_loss + opponent_risk_loss + 0.25 * opponent_fan_threat_loss)
     )
     return {
         "loss": loss,
@@ -818,7 +881,7 @@ def compute_losses(
         "value_loss": value_loss,
         "fan_loss": fan_loss,
         "qualifying_fan_loss": qualifying_fan_loss,
-        "risk_loss": opponent_tenpai_loss + opponent_risk_loss,
+        "risk_loss": opponent_tenpai_loss + opponent_risk_loss + 0.25 * opponent_fan_threat_loss,
     }
 
 
@@ -930,6 +993,7 @@ def build_loss_weights(
     low_sample_weight_scale: float,
     early_wall_threshold: int,
     early_wall_scale: float,
+    winner_weight_boost: float = 1.0,
 ) -> dict[str, float]:
     merged = with_static_loss_weights(
         apply_fine_tune_preset(weights, preset),
@@ -942,6 +1006,7 @@ def build_loss_weights(
     merged["low_sample_weight_scale"] = low_sample_weight_scale
     merged["early_wall_threshold"] = float(early_wall_threshold)
     merged["early_wall_scale"] = early_wall_scale
+    merged["winner_weight_boost"] = winner_weight_boost
     return merged
 
 
@@ -979,6 +1044,7 @@ def sample_weights_for_batch(
     low_sample_weight_scale: float = 1.0,
     early_wall_threshold: int | float = 0,
     early_wall_scale: float = 1.0,
+    winner_weight_boost: float = 1.0,
 ) -> torch.Tensor:
     raw = batch.get("sample_weight")
     if raw is None:
@@ -986,6 +1052,15 @@ def sample_weights_for_batch(
         weights = torch.ones((size,), device=device, dtype=torch.float32)
     else:
         weights = raw.to(device=device, dtype=torch.float32).view(-1).clamp_min(0.0)
+    if winner_weight_boost != 1.0:
+        value_target = batch.get("value_target")
+        if value_target is not None:
+            won_mask = value_target.to(device=device, dtype=torch.float32).view(-1) > 0.0
+            weights = weights * torch.where(
+                won_mask,
+                torch.full_like(weights, max(0.0, winner_weight_boost)),
+                torch.ones_like(weights),
+            )
     if low_sample_weight_threshold > 0.0 and low_sample_weight_scale != 1.0:
         weights = weights * torch.where(
             weights < low_sample_weight_threshold,

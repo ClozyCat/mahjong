@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-EXPECTED_METADATA_SCHEMA_VERSION = 8
+EXPECTED_METADATA_SCHEMA_VERSION = 9
+SUPPORTED_METADATA_SCHEMA_VERSIONS = (8, 9)
 DEFAULT_INPUT_PATH = "backend/bot_trainer/datasets/data.txt"
 DEFAULT_DATASETS2_INPUT_PATH = "backend/bot_trainer/datasets2"
 DEFAULT_DATA_DIR = "backend/bot_trainer/v2/sft/out"
@@ -152,10 +153,10 @@ def assert_dataset_contract(data_dir: Path) -> None:
     status = dataset_status(data_dir)
     if not status.complete:
         raise SystemExit(f"Dataset is incomplete; missing: {', '.join(status.missing_files)}")
-    if status.metadata_schema_version != EXPECTED_METADATA_SCHEMA_VERSION:
+    if status.metadata_schema_version not in SUPPORTED_METADATA_SCHEMA_VERSIONS:
         raise SystemExit(
             "Unsupported dataset schema: "
-            f"{status.metadata_schema_version}; expected {EXPECTED_METADATA_SCHEMA_VERSION}."
+            f"{status.metadata_schema_version}; expected one of {SUPPORTED_METADATA_SCHEMA_VERSIONS}."
         )
 
 

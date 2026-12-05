@@ -33,6 +33,7 @@ pub struct RoomScoringCache {
     pub opponent_discards_by_seat: Vec<Vec<String>>,
     pub opponent_melds_by_seat: Vec<Vec<Vec<String>>>,
     pub discard_history: Vec<RoomDiscardEvent>,
+    pub table_events: Vec<RoomTableEvent>,
     pub restricted_discard_tile_key: Option<String>,
     pub drawn_tile_id: Option<String>,
     pub last_discard_tile_key: Option<String>,
@@ -43,6 +44,13 @@ pub struct RoomScoringCache {
 pub struct RoomDiscardEvent {
     pub seat_index: usize,
     pub tile_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomTableEvent {
+    pub seat_index: usize,
+    pub tile_key: String,
+    pub event_kind: u8,
 }
 
 impl RoomScoringCache {
@@ -90,6 +98,7 @@ impl RoomScoringCache {
                 opponent_discards_by_seat: Vec::new(),
                 opponent_melds_by_seat: Vec::new(),
                 discard_history: Vec::new(),
+                table_events: Vec::new(),
                 restricted_discard_tile_key: None,
                 drawn_tile_id: state
                     .pending_timeout
@@ -163,6 +172,16 @@ impl RoomScoringCache {
                 .map(|event| RoomDiscardEvent {
                     seat_index: event.seat_index,
                     tile_key: event.tile_key.clone(),
+                })
+                .collect(),
+            table_events: round
+                .score_trackers
+                .table_events
+                .iter()
+                .map(|event| RoomTableEvent {
+                    seat_index: event.seat_index,
+                    tile_key: event.tile_key.clone(),
+                    event_kind: event.event_kind,
                 })
                 .collect(),
             restricted_discard_tile_key: round.restricted_discard_tile_key.clone(),
@@ -327,6 +346,7 @@ mod tests {
                         payer_seats: vec![1, 2, 3],
                         tile_key: Some("w1".to_string()),
                     }],
+                    table_events: Vec::new(),
                 },
                 last_action_context: LastActionContext::default(),
                 rule_state: RuleRuntimeState::default(),

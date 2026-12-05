@@ -1,16 +1,27 @@
 use super::action_space::{
-    CLAIM_ACTION_COUNT, SELF_KONG_ACTION_COUNT, TILE_KIND_COUNT, claim_action_index,
+    CLAIM_ACTION_COUNT, SELF_KONG_ACTION_COUNT, TILE_KEYS, TILE_KIND_COUNT, claim_action_index,
     self_kong_action_index, tile_index,
 };
 use super::context::{BotContext, BotSelfKongKind, seat_wind_key};
+use crate::core::state::{
+    TABLE_EVENT_CONCEALED_KONG, TABLE_EVENT_HAND_CUT, TABLE_EVENT_TSUMOGIRI,
+};
 use crate::room_scoring::RoomScoringCache;
+use crate::rules::scoring::{
+    EvaluationInput, TimingFeatures, decompose_winning_hand_with_melds_uncached,
+    evaluate_fans_uncached, extract_hand_features_uncached, winning_tile_indices_from_counts,
+};
 
 const TILE_PLANE_COUNT: usize = 10;
 const SCALAR_FEATURE_COUNT: usize = 13;
 const TILE_PLANE_COUNT_V3: usize = 24;
 pub(crate) const SCALAR_FEATURE_COUNT_V3: usize = 18;
+pub(crate) const TILE_PLANE_COUNT_V4: usize = 34;
+pub(crate) const SCALAR_FEATURE_COUNT_V4: usize = 26;
 const DISCARD_SEQUENCE_LENGTH: usize = 32;
 const DISCARD_EVENT_FEATURE_COUNT: usize = 40;
+pub(crate) const EVENT_SEQUENCE_LENGTH_V4: usize = 128;
+pub(crate) const EVENT_FEATURE_COUNT_V4: usize = 48;
 
 #[allow(dead_code)]
 const GLOBAL_TILE_PLANE_COUNT: usize = 40;
@@ -21,6 +32,7 @@ const GLOBAL_SCALAR_FEATURE_COUNT: usize = 20;
 pub(crate) enum FeatureVersion {
     V2,
     V3,
+    V4,
 }
 
 #[derive(Clone, Debug)]
@@ -28,6 +40,8 @@ pub(crate) struct BotFeaturesV2 {
     pub(crate) feature_version: FeatureVersion,
     pub(crate) tile_plane_count: usize,
     pub(crate) scalar_feature_count: usize,
+    pub(crate) sequence_length: usize,
+    pub(crate) sequence_feature_count: usize,
     pub(crate) tile_planes: Vec<f32>,
     pub(crate) scalar_features: Vec<f32>,
     pub(crate) discard_sequence: Vec<f32>,
@@ -44,6 +58,7 @@ pub(crate) fn encode_bot_context_for_version(
     match version {
         FeatureVersion::V2 => encode_bot_context_v2(context),
         FeatureVersion::V3 => encode_bot_context_v3(context),
+        FeatureVersion::V4 => encode_bot_context_v4(context),
     }
 }
 
@@ -52,6 +67,8 @@ pub(crate) fn encode_bot_context_v2(context: &BotContext) -> BotFeaturesV2 {
         feature_version: FeatureVersion::V2,
         tile_plane_count: TILE_PLANE_COUNT,
         scalar_feature_count: SCALAR_FEATURE_COUNT,
+        sequence_length: DISCARD_SEQUENCE_LENGTH,
+        sequence_feature_count: DISCARD_EVENT_FEATURE_COUNT,
         tile_planes: encode_tile_planes(context),
         scalar_features: encode_scalar_features(context),
         discard_sequence: encode_discard_sequence(context),
@@ -72,6 +89,8 @@ pub(crate) fn encode_bot_context_v3(context: &BotContext) -> BotFeaturesV2 {
         feature_version: FeatureVersion::V3,
         tile_plane_count: TILE_PLANE_COUNT_V3,
         scalar_feature_count: SCALAR_FEATURE_COUNT_V3,
+        sequence_length: DISCARD_SEQUENCE_LENGTH,
+        sequence_feature_count: DISCARD_EVENT_FEATURE_COUNT,
         tile_planes: encode_tile_planes_v3(context, &meld_open_flags),
         scalar_features: encode_scalar_features_v3(context, &meld_open_flags),
         discard_sequence: encode_discard_sequence(context),
@@ -80,6 +99,35 @@ pub(crate) fn encode_bot_context_v3(context: &BotContext) -> BotFeaturesV2 {
         self_kong_mask: legal_self_kong_mask(context),
         hu_mask: legal_hu_mask(context),
     }
+}
+
+pub(crate) fn encode_bot_context_v4(context: &BotContext) -> BotFeaturesV2 {
+    let (_, meld_open_flags) = crate::rules::standard::win::classify_meld_groups_for_projection(
+        context.seat_index,
+        &context.player.meld_tile_key_groups,
+        &context.kong_entries,
+    );
+    let (tile_planes, self_tenpai_reachable) = encode_tile_planes_v4(context, &meld_open_flags);
+    let scalar_features =
+        encode_scalar_features_v4(context, &meld_open_flags, self_tenpai_reachable);
+    BotFeaturesV2 {
+        feature_version: FeatureVersion::V4,
+        tile_plane_count: TILE_PLANE_COUNT_V4,
+        scalar_feature_count: SCALAR_FEATURE_COUNT_V4,
+        sequence_length: EVENT_SEQUENCE_LENGTH_V4,
+        sequence_feature_count: EVENT_FEATURE_COUNT_V4,
+        tile_planes,
+        scalar_features,
+        discard_sequence: encode_event_sequence_v4(context),
+        discard_mask: legal_discard_mask(context),
+        claim_mask: legal_claim_mask(context),
+        self_kong_mask: legal_self_kong_mask(context),
+        hu_mask: legal_hu_mask(context),
+    }
+}
+
+pub(crate) fn tile_plane_count_v4() -> usize {
+    TILE_PLANE_COUNT_V4
 }
 
 #[cfg(test)]
@@ -327,6 +375,346 @@ fn encode_scalar_features_v3(context: &BotContext, meld_open_flags: &[bool]) -> 
     features
 }
 
+/// Shared exact Guobiao 8-fan tactical plane calculator used by BOTH live v4 inference
+/// (`encode_bot_context_v4`) AND offline v9 dataset export (`replay.rs`) for 100% bit-for-bit parity.
+///
+/// Returns `([4 * 34] planes, self_tenpai_reachable)`:
+/// - Active turn (concealed_total % 3 == 2):
+///   - plane 0: 1.0 if discarding tile `d` achieves exact >= min_fan tenpai
+///   - plane 1: live unknown copies of qualifying waits / 12.0 (clamped 0..1)
+///   - plane 2: ln(1 + max_qualifying_fan) / ln(89)
+///   - plane 3: ln(1 + min_qualifying_fan) / ln(89)
+/// - Claim window (concealed_total % 3 == 1):
+///   - plane 0: 1.0 on each exact >= min_fan winning wait tile `w` of the current hand
+///   - plane 1: live unknown copies of wait `w` / 4.0
+///   - plane 2: ln(1 + fan(w)) / ln(89)
+///   - plane 3: 1.0 on qualifying wait tiles (already-tenpai indicator)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_guobiao_tactical_planes_v4(
+    concealed_counts: &[u8; TILE_KIND_COUNT],
+    melds: &[Vec<String>],
+    meld_open_flags: &[bool],
+    flower_count: usize,
+    seat_index: usize,
+    seat_wind: &str,
+    round_wind: &str,
+    visible_tile_keys: &[String],
+    unknown_counts: &[u8; TILE_KIND_COUNT],
+    minimum_hu_fan: i64,
+) -> ([f32; 4 * TILE_KIND_COUNT], f32) {
+    let mut out = [0.0_f32; 4 * TILE_KIND_COUNT];
+    let total_concealed: usize = concealed_counts.iter().map(|&c| usize::from(c)).sum();
+    let max_fan_log = 89.0_f32.ln();
+    let mut open_melds_lazy: Option<Vec<Vec<String>>> = None;
+    let mut meld_flat_lazy: Option<Vec<String>> = None;
+    let mut any_reachable = 0.0_f32;
+
+    let eval_wait_fan = |hand_keys: &[String],
+                         wait_idx: usize,
+                         open_melds_lazy: &mut Option<Vec<Vec<String>>>,
+                         meld_flat_lazy: &mut Option<Vec<String>>|
+     -> Option<i64> {
+        let tile_key = TILE_KEYS[wait_idx];
+        let mut simulated = Vec::with_capacity(hand_keys.len() + 1);
+        simulated.extend_from_slice(hand_keys);
+        simulated.push(tile_key.to_string());
+        let decompositions = decompose_winning_hand_with_melds_uncached(&simulated, melds);
+        if decompositions.is_empty() {
+            return None;
+        }
+        let open_melds = open_melds_lazy.get_or_insert_with(|| {
+            melds
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| meld_open_flags.get(i).copied().unwrap_or(true).then(|| m.clone()))
+                .collect()
+        });
+        let meld_flat = meld_flat_lazy
+            .get_or_insert_with(|| melds.iter().flatten().cloned().collect());
+        let features = extract_hand_features_uncached(
+            hand_keys,
+            melds,
+            Some(meld_open_flags),
+            Some(tile_key),
+            Some(seat_wind),
+            Some(round_wind),
+            Some(&decompositions),
+        );
+        let mut all_tiles = Vec::with_capacity(simulated.len() + meld_flat.len());
+        all_tiles.extend(simulated);
+        all_tiles.extend(meld_flat.iter().cloned());
+        let input = EvaluationInput {
+            win_type: "discard".to_string(),
+            winner_seat: Some(seat_index),
+            discarder_seat: Some((seat_index + 3) % 4),
+            ready_hand_declared: false,
+            flower_count,
+            seat_count: 4,
+            features,
+            timing: TimingFeatures::default(),
+            kong_entries: Vec::new(),
+            tile_keys: all_tiles,
+            visible_tile_keys: visible_tile_keys.to_vec(),
+            concealed_tile_keys: hand_keys.to_vec(),
+            meld_tile_key_groups: melds.to_vec(),
+            open_meld_tile_key_groups: open_melds.clone(),
+            incoming_tile: Some(tile_key.to_string()),
+            winning_tile: Some(tile_key.to_string()),
+            decompositions,
+        };
+        let eval = evaluate_fans_uncached(input, minimum_hu_fan);
+        if eval.minimum_qualifying_fan_total >= minimum_hu_fan {
+            Some(eval.fan_total.max(eval.minimum_qualifying_fan_total))
+        } else {
+            None
+        }
+    };
+
+    if total_concealed % 3 == 2 {
+        // Active turn: evaluate each candidate discard d
+        for d in 0..TILE_KIND_COUNT {
+            if concealed_counts[d] == 0 {
+                continue;
+            }
+            let mut after = *concealed_counts;
+            after[d] -= 1;
+            let shape_waits = winning_tile_indices_from_counts(&after, melds.len());
+            if shape_waits.is_empty() {
+                continue;
+            }
+            let mut hand_keys = Vec::with_capacity(total_concealed - 1);
+            for (ti, &cnt) in after.iter().enumerate() {
+                for _ in 0..cnt {
+                    hand_keys.push(TILE_KEYS[ti].to_string());
+                }
+            }
+            let mut qualifying = false;
+            let mut live_wait_sum = 0_u32;
+            let mut max_fan = 0_i64;
+            let mut min_fan = i64::MAX;
+            for &wait_idx in &shape_waits {
+                if let Some(fan) =
+                    eval_wait_fan(&hand_keys, wait_idx, &mut open_melds_lazy, &mut meld_flat_lazy)
+                {
+                    qualifying = true;
+                    live_wait_sum += u32::from(unknown_counts[wait_idx]);
+                    max_fan = max_fan.max(fan);
+                    min_fan = min_fan.min(fan);
+                }
+            }
+            if qualifying {
+                any_reachable = 1.0;
+                out[d] = 1.0;
+                out[TILE_KIND_COUNT + d] = (live_wait_sum as f32 / 12.0).clamp(0.0, 1.0);
+                out[2 * TILE_KIND_COUNT + d] =
+                    ((1.0 + max_fan as f32).ln() / max_fan_log).clamp(0.0, 1.0);
+                out[3 * TILE_KIND_COUNT + d] =
+                    ((1.0 + min_fan.min(max_fan) as f32).ln() / max_fan_log).clamp(0.0, 1.0);
+            }
+        }
+    } else if total_concealed % 3 == 1 {
+        // Claim window: evaluate current 13-tile hand waits
+        let shape_waits = winning_tile_indices_from_counts(concealed_counts, melds.len());
+        if !shape_waits.is_empty() {
+            let mut hand_keys = Vec::with_capacity(total_concealed);
+            for (ti, &cnt) in concealed_counts.iter().enumerate() {
+                for _ in 0..cnt {
+                    hand_keys.push(TILE_KEYS[ti].to_string());
+                }
+            }
+            for &wait_idx in &shape_waits {
+                if let Some(fan) =
+                    eval_wait_fan(&hand_keys, wait_idx, &mut open_melds_lazy, &mut meld_flat_lazy)
+                {
+                    any_reachable = 1.0;
+                    out[wait_idx] = 1.0;
+                    out[TILE_KIND_COUNT + wait_idx] =
+                        (f32::from(unknown_counts[wait_idx]) / 4.0).clamp(0.0, 1.0);
+                    out[2 * TILE_KIND_COUNT + wait_idx] =
+                        ((1.0 + fan as f32).ln() / max_fan_log).clamp(0.0, 1.0);
+                    out[3 * TILE_KIND_COUNT + wait_idx] = 1.0;
+                }
+            }
+        }
+    }
+
+    (out, any_reachable)
+}
+
+fn encode_tile_planes_v4(context: &BotContext, meld_open_flags: &[bool]) -> (Vec<f32>, f32) {
+    let base_v3 = encode_tile_planes_v3(context, meld_open_flags);
+    let mut planes = vec![0.0_f32; TILE_PLANE_COUNT_V4 * TILE_KIND_COUNT];
+    planes[..base_v3.len()].copy_from_slice(&base_v3);
+
+    let seat_count = context.seat_count.max(1);
+
+    // Planes 24..27: opponent +1/+2/+3 hand-cut (手切) discard counts (count / 4.0)
+    for event in &context.table_events {
+        if event.event_kind != TABLE_EVENT_HAND_CUT {
+            continue;
+        }
+        let rel = (event.seat_index + seat_count - context.seat_index) % seat_count;
+        if (1..=3).contains(&rel) {
+            if let Some(ti) = tile_index(&event.tile_key) {
+                let offset = (24 + rel - 1) * TILE_KIND_COUNT + ti;
+                planes[offset] = (planes[offset] + 0.25).min(1.0);
+            }
+        }
+    }
+
+    // Planes 27..30: opponent +1/+2/+3 chow meld tile counts (count / 4.0)
+    for offset in 1..=3 {
+        let seat = (context.seat_index + offset) % seat_count;
+        if let Some(melds) = context.opponent_melds_by_seat.get(seat) {
+            for meld in melds {
+                if !meld.is_empty() && !is_identical_meld(meld) {
+                    add_normalized_count_plane(
+                        &mut planes,
+                        27 + offset - 1,
+                        meld.iter().map(String::as_str),
+                    );
+                }
+            }
+        }
+    }
+
+    // Reconstruct own concealed counts & unknown tile counts for exact 8-fan tactical planes
+    let mut own_counts = [0_u8; TILE_KIND_COUNT];
+    for tile in &context.player.concealed_tiles {
+        if !tile.is_flower {
+            if let Some(idx) = tile_index(&tile.tile_key) {
+                own_counts[idx] = own_counts[idx].saturating_add(1);
+            }
+        }
+    }
+    let mut unknown_counts = [0_u8; TILE_KIND_COUNT];
+    for t in 0..TILE_KIND_COUNT {
+        unknown_counts[t] = (planes[8 * TILE_KIND_COUNT + t] * 4.0).round().clamp(0.0, 4.0) as u8;
+    }
+
+    let seat_wind = seat_wind_key(context.seat_index, context.dealer_seat);
+    let round_wind = context.round_wind.as_deref().unwrap_or("east");
+    let (tactical_planes, self_tenpai_reachable) = compute_guobiao_tactical_planes_v4(
+        &own_counts,
+        &context.player.meld_tile_key_groups,
+        meld_open_flags,
+        context.player.flower_count,
+        context.seat_index,
+        &seat_wind,
+        round_wind,
+        &context.visible_tile_keys,
+        &unknown_counts,
+        context.minimum_hu_fan.max(8),
+    );
+    planes[30 * TILE_KIND_COUNT..34 * TILE_KIND_COUNT].copy_from_slice(&tactical_planes);
+
+    (planes, self_tenpai_reachable)
+}
+
+fn encode_scalar_features_v4(
+    context: &BotContext,
+    meld_open_flags: &[bool],
+    self_tenpai_reachable: f32,
+) -> Vec<f32> {
+    let mut features = encode_scalar_features_v3(context, meld_open_flags);
+    features.resize(SCALAR_FEATURE_COUNT_V4, 0.0);
+
+    let seat_count = context.seat_count.max(1);
+    for offset in 1..=3 {
+        let seat = (context.seat_index + offset) % seat_count;
+        let opp_melds = context
+            .opponent_melds_by_seat
+            .get(seat)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        features[18 + offset - 1] = (opp_melds.min(4) as f32) / 4.0;
+
+        // Hand-cut ratio over this opponent's last 6 discards (sudden drop -> strong tenpai tell)
+        let mut recent_total = 0_u32;
+        let mut recent_hand_cut = 0_u32;
+        for event in context.table_events.iter().rev() {
+            if event.seat_index != seat {
+                continue;
+            }
+            if event.event_kind == TABLE_EVENT_HAND_CUT || event.event_kind == TABLE_EVENT_TSUMOGIRI {
+                recent_total += 1;
+                if event.event_kind == TABLE_EVENT_HAND_CUT {
+                    recent_hand_cut += 1;
+                }
+                if recent_total >= 6 {
+                    break;
+                }
+            }
+        }
+        features[21 + offset - 1] = if recent_total > 0 {
+            recent_hand_cut as f32 / recent_total as f32
+        } else {
+            0.0
+        };
+    }
+
+    features[24] = self_tenpai_reachable;
+    let event_len = if !context.table_events.is_empty() {
+        context.table_events.len()
+    } else {
+        context.discard_history.len()
+    };
+    features[25] = (event_len.min(EVENT_SEQUENCE_LENGTH_V4) as f32) / (EVENT_SEQUENCE_LENGTH_V4 as f32);
+    features
+}
+
+fn encode_event_sequence_v4(context: &BotContext) -> Vec<f32> {
+    let mut sequence = vec![0.0_f32; EVENT_SEQUENCE_LENGTH_V4 * EVENT_FEATURE_COUNT_V4];
+    let seat_count = context.seat_count.max(1);
+
+    let fallback_events: Vec<crate::projection::bot_view::BotTableEventView>;
+    let events: &[crate::projection::bot_view::BotTableEventView] = if !context.table_events.is_empty()
+    {
+        &context.table_events
+    } else {
+        fallback_events = context
+            .discard_history
+            .iter()
+            .map(|e| crate::projection::bot_view::BotTableEventView {
+                seat_index: e.seat_index,
+                tile_key: e.tile_key.clone(),
+                event_kind: TABLE_EVENT_HAND_CUT,
+            })
+            .collect();
+        &fallback_events
+    };
+
+    let retained_len = events.len().min(EVENT_SEQUENCE_LENGTH_V4);
+    let start_idx = events.len().saturating_sub(retained_len);
+    let start_slot = EVENT_SEQUENCE_LENGTH_V4 - retained_len;
+
+    for (offset, event) in events[start_idx..].iter().enumerate() {
+        let slot = start_slot + offset;
+        let base = slot * EVENT_FEATURE_COUNT_V4;
+        let hide_tile =
+            event.event_kind == TABLE_EVENT_CONCEALED_KONG && event.seat_index != context.seat_index;
+        if !hide_tile {
+            if let Some(ti) = tile_index(&event.tile_key) {
+                sequence[base + ti] = 1.0;
+            }
+        }
+        let rel = (event.seat_index + seat_count - context.seat_index) % seat_count;
+        if rel < 4 {
+            sequence[base + TILE_KIND_COUNT + rel] = 1.0;
+        }
+        if (1..=7).contains(&event.event_kind) {
+            sequence[base + 38 + usize::from(event.event_kind - 1)] = 1.0;
+        }
+        sequence[base + 45] = (slot + 1) as f32 / EVENT_SEQUENCE_LENGTH_V4 as f32;
+        if offset + 1 == retained_len {
+            sequence[base + 46] = 1.0;
+        }
+        sequence[base + 47] = 1.0;
+    }
+
+    sequence
+}
+
 fn add_normalized_count_plane<'a>(
     planes: &mut [f32],
     plane: usize,
@@ -543,6 +931,7 @@ mod tests {
             opponent_discards_by_seat: vec![vec![], vec![], vec![], vec![]],
             opponent_melds_by_seat: vec![vec![], vec![], vec![], vec![]],
             discard_history: Vec::new(),
+            table_events: Vec::new(),
             kong_entries: Vec::new(),
             player: BotPlayerView {
                 concealed_tiles,
@@ -1016,5 +1405,127 @@ mod global_features_tests {
 
         assert_eq!(scalar_features[0], 0.0 / 3.0);
         assert_eq!(scalar_features[3], -50.0 / 100.0);
+    }
+
+    #[test]
+    fn v4_features_encode_tactical_8fan_planes_hand_cut_and_concealed_kong_privacy() {
+        use super::{
+            EVENT_FEATURE_COUNT_V4, EVENT_SEQUENCE_LENGTH_V4, SCALAR_FEATURE_COUNT_V4,
+            TILE_PLANE_COUNT_V4, encode_bot_context_v4,
+        };
+        use crate::bot::action_space::TILE_KIND_COUNT;
+        use crate::core::state::{
+            TABLE_EVENT_CHOW, TABLE_EVENT_CONCEALED_KONG, TABLE_EVENT_HAND_CUT,
+            TABLE_EVENT_TSUMOGIRI,
+        };
+        use crate::projection::bot_view::{
+            BotContextView, BotPlayerView, BotTableEventView, BotTileView,
+        };
+
+        let tile_keys = [
+            "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w2", "w2", "w5", "w6", "east",
+        ];
+        let mut counts = [0_u8; TILE_KIND_COUNT];
+        let concealed_tiles = tile_keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                if let Some(idx) = tile_index(k) {
+                    counts[idx] += 1;
+                }
+                BotTileView {
+                    tile_id: format!("{k}#{i}"),
+                    tile_key: k.to_string(),
+                    is_flower: false,
+                }
+            })
+            .collect();
+        let mut ctx = BotContextView {
+            seat_index: 0,
+            seat_count: 4,
+            dealer_seat: 0,
+            round_wind: Some("east".to_string()),
+            minimum_hu_fan: 8,
+            cumulative_scores: vec![0, 0, 0, 0],
+            wall_tiles_remaining: 42,
+            visible_tile_keys: Vec::new(),
+            opponent_discards_by_seat: vec![vec![], vec![], vec![], vec![]],
+            opponent_melds_by_seat: vec![vec![], vec![], vec![], vec![]],
+            discard_history: Vec::new(),
+            table_events: Vec::new(),
+            kong_entries: Vec::new(),
+            player: BotPlayerView {
+                concealed_tiles,
+                concealed_tile_counts: counts,
+                meld_tile_key_groups: Vec::new(),
+                flower_count: 0,
+            },
+            restricted_discard_tile_key: None,
+            drawn_tile_id: None,
+            self_kong_candidates: Vec::new(),
+            claim_options: Vec::new(),
+            last_discard_tile_key: None,
+            add_kong_risk_tiles: std::collections::HashSet::new(),
+        };
+        ctx.opponent_melds_by_seat[1] = vec![vec![
+            "t2".to_string(),
+            "t3".to_string(),
+            "t4".to_string(),
+        ]];
+        ctx.table_events = vec![
+            BotTableEventView {
+                seat_index: 1,
+                tile_key: "b9".to_string(),
+                event_kind: TABLE_EVENT_HAND_CUT,
+            },
+            BotTableEventView {
+                seat_index: 1,
+                tile_key: "b8".to_string(),
+                event_kind: TABLE_EVENT_TSUMOGIRI,
+            },
+            BotTableEventView {
+                seat_index: 1,
+                tile_key: "t3".to_string(),
+                event_kind: TABLE_EVENT_CHOW,
+            },
+            BotTableEventView {
+                seat_index: 2,
+                tile_key: "red".to_string(),
+                event_kind: TABLE_EVENT_CONCEALED_KONG,
+            },
+        ];
+
+        let feat = encode_bot_context_v4(&ctx);
+        assert_eq!(feat.tile_plane_count, TILE_PLANE_COUNT_V4);
+        assert_eq!(feat.scalar_feature_count, SCALAR_FEATURE_COUNT_V4);
+        assert_eq!(feat.sequence_length, EVENT_SEQUENCE_LENGTH_V4);
+        assert_eq!(feat.sequence_feature_count, EVENT_FEATURE_COUNT_V4);
+        assert_eq!(feat.tile_planes.len(), 34 * 34);
+        assert_eq!(feat.scalar_features.len(), 26);
+        assert_eq!(feat.discard_sequence.len(), 128 * 48);
+
+        // Plane 24: opp +1 hand-cut discard b9 = 0.25, tsumogiri b8 = 0.0
+        assert_eq!(feat.tile_planes[24 * 34 + tile_index("b9").unwrap()], 0.25);
+        assert_eq!(feat.tile_planes[24 * 34 + tile_index("b8").unwrap()], 0.0);
+
+        // Plane 27: opp +1 chow t2/t3/t4 = 0.25
+        assert_eq!(feat.tile_planes[27 * 34 + tile_index("t2").unwrap()], 0.25);
+        assert_eq!(feat.tile_planes[27 * 34 + tile_index("t3").unwrap()], 0.25);
+
+        // Planes 30..33: discarding east reaches >= 24-fan tenpai!
+        let east_idx = tile_index("east").unwrap();
+        assert_eq!(feat.tile_planes[30 * 34 + east_idx], 1.0);
+        assert!(feat.tile_planes[31 * 34 + east_idx] > 0.0);
+        assert!(feat.tile_planes[32 * 34 + east_idx] > 0.6); // ln(25)/ln(89) ~= 0.71
+        assert_eq!(feat.scalar_features[24], 1.0); // self_tenpai_reachable
+        assert!((feat.scalar_features[21] - 0.5).abs() < 1e-5); // opp +1 hand-cut ratio = 1/2
+
+        // Event sequence privacy: opp seat 2's concealed kong at last slot (127) hides "red"!
+        let last_base = 127 * 48;
+        assert_eq!(feat.discard_sequence[last_base + tile_index("red").unwrap()], 0.0);
+        assert_eq!(feat.discard_sequence[last_base + 34 + 2], 1.0); // rel seat +2
+        assert_eq!(feat.discard_sequence[last_base + 38 + 6], 1.0); // kind=7 -> offset 6
+        assert_eq!(feat.discard_sequence[last_base + 46], 1.0); // is_latest
+        assert_eq!(feat.discard_sequence[last_base + 47], 1.0); // is_active
     }
 }

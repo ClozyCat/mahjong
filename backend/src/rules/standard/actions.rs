@@ -10,7 +10,9 @@ use crate::core::event::GameEvent;
 use crate::core::state::{
     ClaimResponse, DiscardEventState, DisplayMeldOrientation, DisplayMeldState,
     DisplayMeldTileState, KongTrackerEntry, LastActionContext, PendingAction, RobKongWindowAction,
-    RoomState, RoundState,
+    RoomState, RoundState, TABLE_EVENT_ADD_KONG, TABLE_EVENT_CHOW, TABLE_EVENT_CONCEALED_KONG,
+    TABLE_EVENT_EXPOSED_KONG, TABLE_EVENT_HAND_CUT, TABLE_EVENT_PUNG, TABLE_EVENT_TSUMOGIRI,
+    TableEventState,
 };
 use crate::core::tile::Tile;
 use crate::room_scoring::RoomScoringCache;
@@ -406,6 +408,11 @@ fn apply_discard_to_round(
     seat_index: usize,
     discarded_tile: &Tile,
 ) -> Result<(), String> {
+    let is_tsumogiri = matches!(
+        round.last_action_context.kind.as_str(),
+        "draw" | "replacement_draw"
+    ) && round.last_action_context.seat == seat_index
+        && round.last_action_context.tile_id.as_deref() == Some(discarded_tile.tile_id.as_str());
     let removed_tile = remove_player_concealed_tile(round, seat_index, &discarded_tile.tile_id)?;
     if removed_tile.tile_id != discarded_tile.tile_id {
         return Err("invalid_action".to_string());
@@ -416,6 +423,15 @@ fn apply_discard_to_round(
     round.discard_history.push(DiscardEventState {
         seat_index,
         tile_key: discarded_tile.tile_key.clone(),
+    });
+    round.score_trackers.table_events.push(TableEventState {
+        seat_index,
+        tile_key: discarded_tile.tile_key.clone(),
+        event_kind: if is_tsumogiri {
+            TABLE_EVENT_TSUMOGIRI
+        } else {
+            TABLE_EVENT_HAND_CUT
+        },
     });
     round.last_discard = Some(discarded_tile.clone());
     Ok(())
@@ -1543,6 +1559,15 @@ fn apply_self_kong_plan_to_round(
     }
     round.wall.tail_index = round.wall.tail_index.saturating_sub(1);
     push_kong_entry(round, &plan.kong_entry);
+    round.score_trackers.table_events.push(TableEventState {
+        seat_index: plan.kong_entry.actor_seat,
+        tile_key: plan.kong_entry.tile_key.clone().unwrap_or_default(),
+        event_kind: if plan.kong_entry.kong_type == "concealed_kong" {
+            TABLE_EVENT_CONCEALED_KONG
+        } else {
+            TABLE_EVENT_ADD_KONG
+        },
+    });
     round.last_action_context = plan.last_action_context.clone();
     if plan.clear_pending_action {
         round.pending_action = None;
@@ -2113,6 +2138,29 @@ fn apply_selected_claim_plan_to_round(
     if let Some(kong_entry) = plan.kong_entry.as_ref() {
         push_kong_entry(round, kong_entry);
     }
+    let (claim_event_kind, claim_tile_key) = if plan.meld.len() == 4 {
+        (
+            TABLE_EVENT_EXPOSED_KONG,
+            plan.meld.first().cloned().unwrap_or_default(),
+        )
+    } else if plan.meld.len() == 3 && plan.meld[0] == plan.meld[1] {
+        (TABLE_EVENT_PUNG, plan.meld[0].clone())
+    } else {
+        // Chow melds are sorted ascending; index 1 is the middle tile key.
+        (
+            TABLE_EVENT_CHOW,
+            plan.meld
+                .get(1)
+                .or_else(|| plan.meld.first())
+                .cloned()
+                .unwrap_or_default(),
+        )
+    };
+    round.score_trackers.table_events.push(TableEventState {
+        seat_index,
+        tile_key: claim_tile_key,
+        event_kind: claim_event_kind,
+    });
     if let Some(last_action_context) = plan.last_action_context.as_ref() {
         round.last_action_context = last_action_context.clone();
     }

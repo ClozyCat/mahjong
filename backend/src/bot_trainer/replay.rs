@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use super::botzone::{BotZoneAction, BotZoneMatch, BotZoneResult};
 use crate::bot::action_space::{TILE_KEYS, TILE_KIND_COUNT, tile_index};
+use crate::bot::features::compute_guobiao_tactical_planes_v4;
+use crate::core::state::{
+    TABLE_EVENT_ADD_KONG, TABLE_EVENT_CHOW, TABLE_EVENT_CONCEALED_KONG, TABLE_EVENT_EXPOSED_KONG,
+    TABLE_EVENT_HAND_CUT, TABLE_EVENT_PUNG, TABLE_EVENT_TSUMOGIRI,
+};
 use crate::rules::scoring::{
     EvaluationInput, TimingFeatures, decompose_winning_hand_with_melds_uncached,
     evaluate_fans_uncached, extract_hand_features_uncached, winning_tile_indices_from_counts,
@@ -47,6 +52,8 @@ pub(crate) struct TrainingDecisionSampleV2 {
     pub(crate) opponent_tenpai_target: Vec<f32>,
     pub(crate) opponent_risk_target: Vec<Vec<f32>>,
     pub(crate) opponent_risk_mask: Vec<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) opponent_fan_threat_target: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +83,12 @@ pub(crate) struct SerializableBotContext {
     #[serde(default)]
     pub(crate) opponent_meld_open_flags_by_seat: Vec<Vec<bool>>,
     pub(crate) discard_history: Vec<SerializableDiscardEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) table_events: Vec<SerializableTableEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tactical_entries_v4: Vec<[u16; 4]>,
+    #[serde(default)]
+    pub(crate) self_tenpai_reachable: bool,
     pub(crate) player: SerializableBotPlayer,
     pub(crate) restricted_discard_tile_key: Option<String>,
     pub(crate) drawn_tile_id: Option<String>,
@@ -89,6 +102,13 @@ pub(crate) struct SerializableBotContext {
 pub(crate) struct SerializableDiscardEvent {
     pub(crate) seat_index: usize,
     pub(crate) tile_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct SerializableTableEvent {
+    pub(crate) seat_index: usize,
+    pub(crate) tile_key: String,
+    pub(crate) event_kind: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,15 +193,29 @@ pub(crate) fn replay_match_to_samples(
                     },
                     outcome,
                 ));
+                let is_tsumogiri = state.current_drawn_tile_keys[event.actor]
+                    .as_deref()
+                    == Some(tile_key.as_str());
                 state.remove_one_tile(event.actor, tile_key);
                 state.discards[event.actor].push(tile_key.clone());
+                let std_actor = botzone_seat_to_standard(event.actor);
                 state.discard_history.push(SerializableDiscardEvent {
-                    seat_index: botzone_seat_to_standard(event.actor),
+                    seat_index: std_actor,
                     tile_key: tile_key.clone(),
+                });
+                state.table_events.push(SerializableTableEvent {
+                    seat_index: std_actor,
+                    tile_key: tile_key.clone(),
+                    event_kind: if is_tsumogiri {
+                        TABLE_EVENT_TSUMOGIRI
+                    } else {
+                        TABLE_EVENT_HAND_CUT
+                    },
                 });
                 state.last_discard_tile_key = Some(tile_key.clone());
                 state.last_discarder_seat = Some(event.actor);
                 state.current_drawn_tile_ids[event.actor] = None;
+                state.current_drawn_tile_keys[event.actor] = None;
                 state.restricted_discard_tile_key = None;
 
                 let declared_claims = declared_claims_after_play(record, event_index);
@@ -196,12 +230,30 @@ pub(crate) fn replay_match_to_samples(
             }
             BotZoneAction::Chi { middle_tile_key } => {
                 state.apply_chow(event.actor, middle_tile_key);
+                state.current_drawn_tile_keys[event.actor] = None;
+                state.table_events.push(SerializableTableEvent {
+                    seat_index: botzone_seat_to_standard(event.actor),
+                    tile_key: middle_tile_key.clone(),
+                    event_kind: TABLE_EVENT_CHOW,
+                });
             }
             BotZoneAction::Peng { tile_key } => {
                 state.apply_same_tile_meld(event.actor, tile_key, 2);
+                state.current_drawn_tile_keys[event.actor] = None;
+                state.table_events.push(SerializableTableEvent {
+                    seat_index: botzone_seat_to_standard(event.actor),
+                    tile_key: tile_key.clone(),
+                    event_kind: TABLE_EVENT_PUNG,
+                });
             }
             BotZoneAction::Gang { tile_key } => {
                 state.apply_same_tile_meld(event.actor, tile_key, 3);
+                state.current_drawn_tile_keys[event.actor] = None;
+                state.table_events.push(SerializableTableEvent {
+                    seat_index: botzone_seat_to_standard(event.actor),
+                    tile_key: tile_key.clone(),
+                    event_kind: TABLE_EVENT_EXPOSED_KONG,
+                });
             }
             BotZoneAction::AnGang { tile_key } => {
                 samples.push(state.self_kong_sample(
@@ -215,6 +267,12 @@ pub(crate) fn replay_match_to_samples(
                     outcome_by_seat[event.actor].clone(),
                 ));
                 state.apply_concealed_kong(event.actor, tile_key);
+                state.current_drawn_tile_keys[event.actor] = None;
+                state.table_events.push(SerializableTableEvent {
+                    seat_index: botzone_seat_to_standard(event.actor),
+                    tile_key: tile_key.clone(),
+                    event_kind: TABLE_EVENT_CONCEALED_KONG,
+                });
             }
             BotZoneAction::BuGang { tile_key } => {
                 samples.push(state.self_kong_sample(
@@ -237,6 +295,12 @@ pub(crate) fn replay_match_to_samples(
                     &outcome_by_seat,
                 ));
                 state.apply_add_kong(event.actor, tile_key);
+                state.current_drawn_tile_keys[event.actor] = None;
+                state.table_events.push(SerializableTableEvent {
+                    seat_index: botzone_seat_to_standard(event.actor),
+                    tile_key: tile_key.clone(),
+                    event_kind: TABLE_EVENT_ADD_KONG,
+                });
             }
             BotZoneAction::Hu { .. } => {
                 if state.current_drawn_tile_ids[event.actor].is_some() {
@@ -264,6 +328,7 @@ struct OpponentTargets {
     tenpai: Vec<f32>,
     risk: Vec<Vec<f32>>,
     mask: Vec<Vec<f32>>,
+    fan_threat: Vec<f32>,
 }
 
 struct ReplayState {
@@ -271,16 +336,18 @@ struct ReplayState {
     hands: [Vec<SerializableBotTile>; 4],
     discards: [Vec<String>; 4],
     discard_history: Vec<SerializableDiscardEvent>,
+    table_events: Vec<SerializableTableEvent>,
     melds: [Vec<Vec<String>>; 4],
     meld_open_flags: [Vec<bool>; 4],
     wall_tiles_remaining: i64,
     last_discard_tile_key: Option<String>,
     last_discarder_seat: Option<usize>,
     current_drawn_tile_ids: [Option<String>; 4],
+    current_drawn_tile_keys: [Option<String>; 4],
     restricted_discard_tile_key: Option<String>,
     next_sequence: usize,
     seat_shape_waits: RefCell<[Option<Vec<usize>>; 4]>,
-    seat_qualifying_waits: RefCell<[Option<(u64, Vec<f32>)>; 4]>,
+    seat_qualifying_waits: RefCell<[Option<(u64, Vec<f32>, f32)>; 4]>,
 }
 
 impl ReplayState {
@@ -306,12 +373,14 @@ impl ReplayState {
             hands,
             discards: std::array::from_fn(|_| Vec::new()),
             discard_history: Vec::new(),
+            table_events: Vec::new(),
             melds: std::array::from_fn(|_| Vec::new()),
             meld_open_flags: std::array::from_fn(|_| Vec::new()),
             wall_tiles_remaining: (TOTAL_TILE_COUNT - total_dealt).max(0),
             last_discard_tile_key: None,
             last_discarder_seat: None,
             current_drawn_tile_ids: std::array::from_fn(|_| None),
+            current_drawn_tile_keys: std::array::from_fn(|_| None),
             restricted_discard_tile_key: None,
             next_sequence,
             seat_shape_waits: RefCell::new(std::array::from_fn(|_| None)),
@@ -331,6 +400,7 @@ impl ReplayState {
         self.wall_tiles_remaining = (self.wall_tiles_remaining - 1).max(0);
         self.hands[seat].push(tile);
         self.current_drawn_tile_ids[seat] = Some(tile_id);
+        self.current_drawn_tile_keys[seat] = Some(tile_key.to_string());
         self.invalidate_seat_cache(seat);
     }
 
@@ -372,6 +442,7 @@ impl ReplayState {
             opponent_tenpai_target: opponent_targets.tenpai,
             opponent_risk_target: opponent_targets.risk,
             opponent_risk_mask: opponent_targets.mask,
+            opponent_fan_threat_target: opponent_targets.fan_threat,
         };
         *decision_index += 1;
         sample
@@ -408,6 +479,7 @@ impl ReplayState {
             opponent_tenpai_target: opponent_targets.tenpai,
             opponent_risk_target: opponent_targets.risk,
             opponent_risk_mask: opponent_targets.mask,
+            opponent_fan_threat_target: opponent_targets.fan_threat,
         };
         *decision_index += 1;
         sample
@@ -451,6 +523,7 @@ impl ReplayState {
             opponent_tenpai_target: opponent_targets.tenpai,
             opponent_risk_target: opponent_targets.risk,
             opponent_risk_mask: opponent_targets.mask,
+            opponent_fan_threat_target: opponent_targets.fan_threat,
         };
         *decision_index += 1;
         sample
@@ -507,6 +580,7 @@ impl ReplayState {
                 opponent_tenpai_target: opponent_targets.tenpai,
                 opponent_risk_target: opponent_targets.risk,
                 opponent_risk_mask: opponent_targets.mask,
+                opponent_fan_threat_target: opponent_targets.fan_threat,
             });
             *decision_index += 1;
         }
@@ -550,6 +624,7 @@ impl ReplayState {
                 opponent_tenpai_target: opponent_targets.tenpai,
                 opponent_risk_target: opponent_targets.risk,
                 opponent_risk_mask: opponent_targets.mask,
+                opponent_fan_threat_target: opponent_targets.fan_threat,
             });
             *decision_index += 1;
         }
@@ -565,24 +640,92 @@ impl ReplayState {
     ) -> SerializableBotContext {
         let standard_seat_index = botzone_seat_to_standard(seat_index);
         let standard_dealer_seat = botzone_seat_to_standard(record.dealer_seat);
+        let seat_wind = standard_seat_wind(standard_seat_index, standard_dealer_seat);
+        let visible_tile_keys = self.visible_tile_keys();
+        let own_counts = tile_counts(&self.hands[seat_index]);
+        let mut known_counts = own_counts;
+        for tile_key in &visible_tile_keys {
+            if let Some(idx) = tile_index(tile_key) {
+                known_counts[idx] = known_counts[idx].saturating_add(1);
+            }
+        }
+        for seat_melds in &self.melds {
+            for meld in seat_melds {
+                if meld.len() == 4 && meld.iter().all(|k| k == &meld[0]) {
+                    if let Some(idx) = tile_index(&meld[0]) {
+                        known_counts[idx] = known_counts[idx].saturating_add(1);
+                    }
+                }
+            }
+        }
+        let mut unknown_counts = [0_u8; TILE_KIND_COUNT];
+        for t in 0..TILE_KIND_COUNT {
+            unknown_counts[t] = 4_u8.saturating_sub(known_counts[t]);
+        }
+
+        let (tactical_planes, self_tenpai_reachable_f) = compute_guobiao_tactical_planes_v4(
+            &own_counts,
+            &self.melds[seat_index],
+            &self.meld_open_flags[seat_index],
+            0,
+            standard_seat_index,
+            seat_wind,
+            &record.round_wind,
+            &visible_tile_keys,
+            &unknown_counts,
+            QUALIFYING_MINIMUM_FAN,
+        );
+        let mut tactical_entries_v4 = Vec::new();
+        for t in 0..TILE_KIND_COUNT {
+            if tactical_planes[t] > 0.5 {
+                let q1 = (tactical_planes[TILE_KIND_COUNT + t] * 1000.0)
+                    .round()
+                    .clamp(0.0, 1000.0) as u16;
+                let q2 = (tactical_planes[2 * TILE_KIND_COUNT + t] * 1000.0)
+                    .round()
+                    .clamp(0.0, 1000.0) as u16;
+                let q3 = (tactical_planes[3 * TILE_KIND_COUNT + t] * 1000.0)
+                    .round()
+                    .clamp(0.0, 1000.0) as u16;
+                tactical_entries_v4.push([t as u16, q1, q2, q3]);
+            }
+        }
+
+        let table_events = self
+            .table_events
+            .iter()
+            .map(|e| SerializableTableEvent {
+                seat_index: e.seat_index,
+                tile_key: if e.event_kind == TABLE_EVENT_CONCEALED_KONG
+                    && e.seat_index != standard_seat_index
+                {
+                    String::new()
+                } else {
+                    e.tile_key.clone()
+                },
+                event_kind: e.event_kind,
+            })
+            .collect();
+
         SerializableBotContext {
             seat_index: standard_seat_index,
             seat_count: 4,
             dealer_seat: standard_dealer_seat,
-            seat_wind: Some(
-                standard_seat_wind(standard_seat_index, standard_dealer_seat).to_string(),
-            ),
+            seat_wind: Some(seat_wind.to_string()),
             round_wind: record.round_wind.clone(),
             cumulative_scores: reorder_botzone_seat_array(&record.cumulative_scores),
             wall_tiles_remaining: self.wall_tiles_remaining,
-            visible_tile_keys: self.visible_tile_keys(),
+            visible_tile_keys,
             opponent_discards_by_seat: reorder_botzone_seat_array(&self.discards),
             opponent_melds_by_seat: reorder_botzone_seat_array(&self.melds),
             opponent_meld_open_flags_by_seat: reorder_botzone_seat_array(&self.meld_open_flags),
             discard_history: self.discard_history.clone(),
+            table_events,
+            tactical_entries_v4,
+            self_tenpai_reachable: self_tenpai_reachable_f > 0.5,
             player: SerializableBotPlayer {
                 concealed_tiles: self.hands[seat_index].clone(),
-                concealed_tile_counts: tile_counts(&self.hands[seat_index]).to_vec(),
+                concealed_tile_counts: own_counts.to_vec(),
                 meld_tile_key_groups: self.melds[seat_index].clone(),
                 meld_open_flags: self.meld_open_flags[seat_index].clone(),
                 flower_count: 0,
@@ -604,6 +747,7 @@ impl ReplayState {
         let mut tenpai = Vec::with_capacity(3);
         let mut risk = Vec::with_capacity(3);
         let mut mask = Vec::with_capacity(3);
+        let mut fan_threat = Vec::with_capacity(3);
 
         for opponent_offset in 1..=3 {
             let standard_opponent = (standard_current + opponent_offset) % 4;
@@ -625,6 +769,7 @@ impl ReplayState {
                 tenpai.push(0.0);
                 risk.push(vec![0.0; TILE_KIND_COUNT]);
                 mask.push(vec![0.0; TILE_KIND_COUNT]);
+                fan_threat.push(0.0);
                 continue;
             }
 
@@ -639,17 +784,17 @@ impl ReplayState {
                 let cache = self.seat_qualifying_waits.borrow();
                 cache[opponent_seat]
                     .as_ref()
-                    .and_then(|(mask_bits, targets)| {
+                    .and_then(|(mask_bits, targets, max_fan_norm)| {
                         if *mask_bits == visible_ge3_mask {
-                            Some(targets.clone())
+                            Some((targets.clone(), *max_fan_norm))
                         } else {
                             None
                         }
                     })
             };
 
-            let winning_targets = match cached_targets {
-                Some(targets) => targets,
+            let (winning_targets, max_fan_norm) = match cached_targets {
+                Some(entry) => entry,
                 None => {
                     let concealed_tile_keys = self.hands[opponent_seat]
                         .iter()
@@ -660,7 +805,7 @@ impl ReplayState {
                         visible_tiles_lazy.get_or_insert_with(|| self.visible_tile_keys());
                     let opponent_seat_wind =
                         standard_seat_wind(standard_opponent, standard_dealer);
-                    let targets = opponent_qualifying_winning_tile_targets(
+                    let (targets, max_fan_norm) = opponent_qualifying_winning_tile_targets(
                         &concealed_tile_keys,
                         melds,
                         open_flags,
@@ -672,8 +817,8 @@ impl ReplayState {
                         &shape_waits,
                     );
                     self.seat_qualifying_waits.borrow_mut()[opponent_seat] =
-                        Some((visible_ge3_mask, targets.clone()));
-                    targets
+                        Some((visible_ge3_mask, targets.clone(), max_fan_norm));
+                    (targets, max_fan_norm)
                 }
             };
 
@@ -684,9 +829,15 @@ impl ReplayState {
                 if is_qualified_tenpai { 1.0 } else { 0.0 };
                 TILE_KIND_COUNT
             ]);
+            fan_threat.push(if is_qualified_tenpai { max_fan_norm } else { 0.0 });
         }
 
-        OpponentTargets { tenpai, risk, mask }
+        OpponentTargets {
+            tenpai,
+            risk,
+            mask,
+            fan_threat,
+        }
     }
 
     fn claim_options(
@@ -1272,11 +1423,12 @@ fn opponent_qualifying_winning_tile_targets(
     opponent_seat: usize,
     discarder_seat: usize,
     shape_waits: &[usize],
-) -> Vec<f32> {
+) -> (Vec<f32>, f32) {
     let mut targets = vec![0.0_f32; TILE_KIND_COUNT];
     if shape_waits.is_empty() {
-        return targets;
+        return (targets, 0.0);
     }
+    let mut max_fan = 0_i64;
     let open_melds: Vec<Vec<String>> = melds
         .iter()
         .enumerate()
@@ -1325,13 +1477,18 @@ fn opponent_qualifying_winning_tile_targets(
             winning_tile: Some(tile_key.to_string()),
             decompositions,
         };
-        if evaluate_fans_uncached(input, QUALIFYING_MINIMUM_FAN).minimum_qualifying_fan_total
-            >= QUALIFYING_MINIMUM_FAN
-        {
+        let eval = evaluate_fans_uncached(input, QUALIFYING_MINIMUM_FAN);
+        if eval.minimum_qualifying_fan_total >= QUALIFYING_MINIMUM_FAN {
             targets[tile_idx] = 1.0;
+            max_fan = max_fan.max(eval.fan_total.max(eval.minimum_qualifying_fan_total));
         }
     }
-    targets
+    let max_fan_norm = if max_fan > 0 {
+        ((1.0 + max_fan as f32).ln() / 89.0_f32.ln()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (targets, max_fan_norm)
 }
 
 fn make_tile(match_id: &str, seat: usize, sequence: usize, tile_key: &str) -> SerializableBotTile {
