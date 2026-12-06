@@ -4,6 +4,7 @@ use super::features::{
     discard_event_feature_count_v2, discard_sequence_length_v2,
 };
 use super::neural::{NeuralDecisionScores, RankedClaimScore, RankedTileScore};
+use super::search::{SearchConfig, search_claim_logits, search_discard_logits};
 use crate::bot::action_space::{CLAIM_ACTION_COUNT, SELF_KONG_ACTION_COUNT};
 use rand::{Rng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,8 @@ pub struct BotPolicyConfig {
     pub always_take_legal_hu: bool,
     #[serde(default)]
     pub legacy_unscaled_qualifying_fan_gate: bool,
+    #[serde(default)]
+    pub search: SearchConfig,
 }
 
 impl BotPolicyConfig {
@@ -59,6 +62,7 @@ impl BotPolicyConfig {
             use_joint_tenpai_risk: default_use_joint_tenpai_risk(),
             always_take_legal_hu: default_always_take_legal_hu(),
             legacy_unscaled_qualifying_fan_gate: false,
+            search: SearchConfig::default(),
         }
     }
 
@@ -77,6 +81,7 @@ impl BotPolicyConfig {
             use_joint_tenpai_risk: false,
             always_take_legal_hu: false,
             legacy_unscaled_qualifying_fan_gate: true,
+            search: SearchConfig::default(),
         }
     }
 }
@@ -216,7 +221,13 @@ pub(crate) fn choose_active_turn_decision_with_config_and_rng(
                 )
             }
         } else {
-            select_neural_only_active_turn_action(context, &features, &scores, Some(&risk_config))
+            select_neural_only_active_turn_action_with_search(
+                context,
+                &features,
+                &scores,
+                Some(&risk_config),
+                &config.search,
+            )
         };
         if let Some(action) = action {
             telemetry.used_neural_action = true;
@@ -260,7 +271,15 @@ pub(crate) fn choose_claim_decision_with_config_and_rng(
                 sample_neural_claim_action(context, &features, &scores, temperature, &mut live_rng)
             }
         } else {
-            select_neural_only_claim(context, &features, &scores)
+            let risk_config = RiskConfig::from_policy_config(config);
+            select_neural_only_claim_with_search(
+                path,
+                context,
+                &features,
+                &scores,
+                Some(&risk_config),
+                &config.search,
+            )
         };
         if let Some(action) = action {
             telemetry.used_neural_action = true;
@@ -354,7 +373,15 @@ pub(crate) fn choose_neural_claim_decision_with_config_and_rng(
         }
         .or_else(|| select_neural_only_claim(context, &features, &scores))?
     } else {
-        select_neural_only_claim(context, &features, &scores)?
+        let risk_config = RiskConfig::from_policy_config(config);
+        select_neural_only_claim_with_search(
+            path,
+            context,
+            &features,
+            &scores,
+            Some(&risk_config),
+            &config.search,
+        )?
     };
     Some(BotPolicyDecision {
         telemetry: BotPolicyDecisionTelemetry {
@@ -368,7 +395,14 @@ pub(crate) fn choose_neural_claim_decision_with_config_and_rng(
 pub(crate) fn bot_policy_config_from_env() -> BotPolicyConfig {
     let model_path = env::var("MAHJONG_BOT_MODEL_PATH")
         .unwrap_or_else(|_| crate::bot_config::SFT_MODEL_PATH.to_string());
-    BotPolicyConfig::default_with_model("env-neural", Some(model_path))
+    let mut cfg = BotPolicyConfig::default_with_model("env-neural", Some(model_path));
+    if matches!(
+        env::var("MAHJONG_BOT_SEARCH").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "on" | "ON")
+    ) {
+        cfg.search = SearchConfig::tactical_default();
+    }
+    cfg
 }
 
 fn neural_decision_scores_for_policy_features(
@@ -1047,16 +1081,34 @@ fn bot_action_for_hu_choice(seat_index: usize, choice: NeuralHuChoice) -> BotAct
     }
 }
 
+#[cfg(test)]
 fn select_neural_only_active_turn_action(
     context: &BotContext,
     features: &BotFeaturesV2,
     scores: &NeuralDecisionScores,
     risk_config: Option<&RiskConfig>,
 ) -> Option<BotAction> {
+    select_neural_only_active_turn_action_with_search(
+        context,
+        features,
+        scores,
+        risk_config,
+        &SearchConfig::default(),
+    )
+}
+
+fn select_neural_only_active_turn_action_with_search(
+    context: &BotContext,
+    features: &BotFeaturesV2,
+    scores: &NeuralDecisionScores,
+    risk_config: Option<&RiskConfig>,
+    search: &SearchConfig,
+) -> Option<BotAction> {
     if let Some(action) = select_neural_only_self_kong(context, scores) {
         return Some(action);
     }
-    let discard_logits = risk_adjusted_discard_logits(scores, risk_config);
+    let (discard_logits, _) =
+        search_discard_logits(context, features, scores, risk_config, search, true);
     select_neural_only_discard_action(
         context,
         &rank_masked_discards_with_features(context, features, &discard_logits),
@@ -1200,7 +1252,27 @@ fn select_neural_only_claim(
     features: &BotFeaturesV2,
     scores: &NeuralDecisionScores,
 ) -> Option<BotAction> {
-    let ranked = rank_masked_claims_with_features(context, features, &scores.claim_logits);
+    select_neural_only_claim_with_search(
+        None,
+        context,
+        features,
+        scores,
+        None,
+        &SearchConfig::default(),
+    )
+}
+
+fn select_neural_only_claim_with_search(
+    model_path: Option<&std::path::Path>,
+    context: &BotContext,
+    features: &BotFeaturesV2,
+    scores: &NeuralDecisionScores,
+    risk_config: Option<&RiskConfig>,
+    search: &SearchConfig,
+) -> Option<BotAction> {
+    let claim_logits =
+        search_claim_logits(model_path, context, features, scores, risk_config, search);
+    let ranked = rank_masked_claims_with_features(context, features, &claim_logits);
     let best = ranked.first()?;
     if best.action_name == "pass" {
         return Some(pass_action(context.seat_index));
@@ -1276,7 +1348,7 @@ fn select_neural_only_self_kong(
     (logit > pass_logit).then_some(action)
 }
 
-fn claim_option_for_ranked_action<'a>(
+pub(crate) fn claim_option_for_ranked_action<'a>(
     context: &'a BotContext,
     ranked_action_name: &str,
 ) -> Option<&'a crate::projection::bot_view::BotClaimOption> {

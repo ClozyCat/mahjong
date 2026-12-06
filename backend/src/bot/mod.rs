@@ -4,6 +4,7 @@ pub mod context;
 pub(crate) mod features;
 pub mod neural;
 pub mod policy;
+pub mod search;
 
 pub use context::BotAction;
 pub use features::FeatureVersion;

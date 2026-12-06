@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use backend::bot::neural::{NeuralOutputSnapshot, inspect_bot_context_neural_scores};
 use backend::bot::policy::BotPolicyConfig;
+use backend::bot::search::SearchConfig;
 use backend::core::engine::try_handle_player_action_in_room_state;
 use backend::core::state::{RoomState, SeatState};
 use backend::evaluation::apply_evaluation_rules;
@@ -34,6 +35,15 @@ struct ArenaArgs {
     baseline_model: Option<String>,
     candidate_risk_weight: Option<f32>,
     candidate_value_scale: Option<f32>,
+    candidate_search: bool,
+    baseline_search: bool,
+    candidate_search_tenpai: Option<f32>,
+    candidate_search_shanten1: Option<f32>,
+    candidate_search_no_claim: bool,
+    candidate_search_no_defense: bool,
+    candidate_search_claim_val: Option<f32>,
+    candidate_search_claim_tenpai: Option<f32>,
+    candidate_search_claim_risk: Option<f32>,
     deals: usize,
     seed: u64,
     min_fan: i64,
@@ -209,10 +219,39 @@ fn main() -> Result<()> {
     if let Some(value_scale) = args.candidate_value_scale {
         candidate_config.discard_value_scale = value_scale;
     }
-    let baseline_config = match args.baseline.as_deref() {
+    if args.candidate_search {
+        candidate_config.search = SearchConfig::tactical_default();
+        if let Some(w) = args.candidate_search_tenpai {
+            candidate_config.search.tenpai_ev_weight = w;
+        }
+        if let Some(w) = args.candidate_search_shanten1 {
+            candidate_config.search.shanten1_ev_weight = w;
+        }
+        if args.candidate_search_no_claim {
+            candidate_config.search.claim_lookahead = false;
+        }
+        if args.candidate_search_no_defense {
+            candidate_config.search.dynamic_defense = false;
+        }
+        if let Some(w) = args.candidate_search_claim_val {
+            candidate_config.search.claim_value_weight = w;
+        }
+        if let Some(w) = args.candidate_search_claim_tenpai {
+            candidate_config.search.claim_tenpai_weight = w;
+        }
+        if let Some(w) = args.candidate_search_claim_risk {
+            candidate_config.search.claim_risk_weight = w;
+        }
+    }
+    let mut baseline_config = match args.baseline.as_deref() {
         Some(spec) => Some(resolve_policy(spec, args.baseline_model.as_deref())?),
         None => None,
     };
+    if args.baseline_search {
+        if let Some(cfg) = baseline_config.as_mut() {
+            cfg.search = SearchConfig::tactical_default();
+        }
+    }
 
     let started = Instant::now();
     let deals = args.deals;
@@ -761,6 +800,11 @@ fn resolve_policy(spec: &str, model_override: Option<&str>) -> Result<BotPolicyC
             cfg.use_joint_tenpai_risk = false;
             cfg
         }
+        "fixed-search" => {
+            let mut cfg = BotPolicyConfig::default_with_model("fixed-search", model_path.clone());
+            cfg.search = SearchConfig::tactical_default();
+            cfg
+        }
         "legacy" => BotPolicyConfig::legacy_with_model("legacy", model_path.clone()),
         path_str => {
             let raw = fs::read_to_string(path_str)
@@ -782,6 +826,15 @@ fn parse_args() -> Result<ArenaArgs> {
     let mut baseline_model: Option<String> = None;
     let mut candidate_risk_weight: Option<f32> = None;
     let mut candidate_value_scale: Option<f32> = None;
+    let mut candidate_search = false;
+    let mut baseline_search = false;
+    let mut candidate_search_tenpai: Option<f32> = None;
+    let mut candidate_search_shanten1: Option<f32> = None;
+    let mut candidate_search_no_claim = false;
+    let mut candidate_search_no_defense = false;
+    let mut candidate_search_claim_val: Option<f32> = None;
+    let mut candidate_search_claim_tenpai: Option<f32> = None;
+    let mut candidate_search_claim_risk: Option<f32> = None;
     let mut deals = 100_usize;
     let mut seed = 20_260_601_u64;
     let mut min_fan = 8_i64;
@@ -803,6 +856,30 @@ fn parse_args() -> Result<ArenaArgs> {
             }
             "--candidate-value-scale" => {
                 candidate_value_scale = Some(next_arg(&mut args, "--candidate-value-scale")?.parse()?)
+            }
+            "--candidate-search" => candidate_search = true,
+            "--baseline-search" => baseline_search = true,
+            "--candidate-search-tenpai" => {
+                candidate_search_tenpai =
+                    Some(next_arg(&mut args, "--candidate-search-tenpai")?.parse()?)
+            }
+            "--candidate-search-shanten1" => {
+                candidate_search_shanten1 =
+                    Some(next_arg(&mut args, "--candidate-search-shanten1")?.parse()?)
+            }
+            "--candidate-search-no-claim" => candidate_search_no_claim = true,
+            "--candidate-search-no-defense" => candidate_search_no_defense = true,
+            "--candidate-search-claim-val" => {
+                candidate_search_claim_val =
+                    Some(next_arg(&mut args, "--candidate-search-claim-val")?.parse()?)
+            }
+            "--candidate-search-claim-tenpai" => {
+                candidate_search_claim_tenpai =
+                    Some(next_arg(&mut args, "--candidate-search-claim-tenpai")?.parse()?)
+            }
+            "--candidate-search-claim-risk" => {
+                candidate_search_claim_risk =
+                    Some(next_arg(&mut args, "--candidate-search-claim-risk")?.parse()?)
             }
             "--deals" => deals = next_arg(&mut args, "--deals")?.parse()?,
             "--seed" => seed = next_arg(&mut args, "--seed")?.parse()?,
@@ -830,6 +907,15 @@ fn parse_args() -> Result<ArenaArgs> {
         baseline_model,
         candidate_risk_weight,
         candidate_value_scale,
+        candidate_search,
+        baseline_search,
+        candidate_search_tenpai,
+        candidate_search_shanten1,
+        candidate_search_no_claim,
+        candidate_search_no_defense,
+        candidate_search_claim_val,
+        candidate_search_claim_tenpai,
+        candidate_search_claim_risk,
         deals,
         seed,
         min_fan,
