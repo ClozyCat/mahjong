@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import warnings
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,14 +35,21 @@ from amp_config import amp_dtype_name, resolve_amp_config
 from dataset import (
     DISCARD_EVENT_FEATURE_COUNT,
     DISCARD_SEQUENCE_LENGTH,
+    EVENT_FEATURE_COUNT_V4,
+    EVENT_SEQUENCE_LENGTH_V4,
     SCALAR_FEATURE_COUNT,
+    SCALAR_FEATURE_COUNT_V4,
+    TILE_DISCRETE_PLANE_COUNT_V4,
     TILE_KIND_COUNT,
     TILE_PLANE_COUNT,
+    TILE_PLANE_COUNT_V4,
+    TILE_TACTICAL_PLANE_COUNT_V4,
     decode_discard_sequence_batch,
 )
 from export_onnx import INPUT_NAMES, OUTPUT_NAMES, OnnxWrapper, write_export_manifest
 from model import (
     GRUDiscardSequenceEncoder,
+    GuobiaoTransformerActor,
     HeadMLP,
     LightweightActor,
     ModelConfig,
@@ -57,12 +65,23 @@ HEAD_DIMS = {HEAD_DISCARD: 34, HEAD_CLAIM: 7, HEAD_SELF_KONG: 3}
 
 ORACLE_TILE_PLANE_COUNT = 8
 ORACLE_SCALAR_COUNT = 12
-WIRE_ITEM_BYTES = TILE_PLANE_COUNT * TILE_KIND_COUNT + SCALAR_FEATURE_COUNT * 4 + DISCARD_SEQUENCE_LENGTH * 3
+WIRE_ITEM_BYTES_V3 = (
+    TILE_PLANE_COUNT * TILE_KIND_COUNT + SCALAR_FEATURE_COUNT * 4 + DISCARD_SEQUENCE_LENGTH * 3
+)
+WIRE_ITEM_BYTES_V4 = (
+    TILE_DISCRETE_PLANE_COUNT_V4 * TILE_KIND_COUNT
+    + TILE_TACTICAL_PLANE_COUNT_V4 * TILE_KIND_COUNT * 2
+    + SCALAR_FEATURE_COUNT_V4 * 4
+    + EVENT_SEQUENCE_LENGTH_V4 * 4
+)
+WIRE_ITEM_BYTES = WIRE_ITEM_BYTES_V3
 WIRE_RESP_FLOATS = 34 + 7 + 3 + 2 + 1 + 1 + 3 + 3 * 34
 
 
 def decode_discard_sequence_gpu(compact_u8: torch.Tensor) -> torch.Tensor:
-    """Zero-sync vectorized discard sequence decoder directly on GPU or CPU."""
+    """Zero-sync vectorized v3 (32x3 -> 32x40) or v4 (128x4 -> 128x48) sequence decoder."""
+    if compact_u8.shape[-1] == 4:
+        return decode_event_sequence_v4_gpu(compact_u8)
     bsz, seq_len, _ = compact_u8.shape
     device = compact_u8.device
     tile_code = compact_u8[:, :, 0].long()
@@ -80,12 +99,45 @@ def decode_discard_sequence_gpu(compact_u8: torch.Tensor) -> torch.Tensor:
     return torch.cat([tile_oh, seat_oh, pos_feat, latest_feat], dim=-1)
 
 
-class OracleValueNet(nn.Module):
-    """Training-only Asymmetric Oracle Critic (Suphx-style).
+def decode_event_sequence_v4_gpu(compact_u8: torch.Tensor) -> torch.Tensor:
+    """Zero-sync vectorized v4 event sequence decoder matching Rust encode_event_sequence_v4 bit-for-bit."""
+    bsz, seq_len, _ = compact_u8.shape
+    device = compact_u8.device
+    tile_code = compact_u8[:, :, 0].long()
+    seat_code = compact_u8[:, :, 1].long()
+    kind_code = compact_u8[:, :, 2].long()
+    latest_flag = compact_u8[:, :, 3].float()
+    active = ((tile_code > 0) | (seat_code > 0) | (kind_code > 0)).float()
 
-    Sees actor's 24 tile planes + 8 oracle planes (3 opponents' concealed hands,
-    live wall counts, 3 opponents' 8-fan waits, self 8-fan waits) + 30 scalars
-    + discard sequence. Decoupled from LightweightActor and never exported to ONNX.
+    tile_oh = F.one_hot(tile_code.clamp(0, TILE_KIND_COUNT), num_classes=TILE_KIND_COUNT + 1)[..., 1:].float()
+    seat_oh = F.one_hot(seat_code.clamp(0, 4), num_classes=5)[..., 1:].float()
+    kind_oh = F.one_hot(kind_code.clamp(0, 7), num_classes=8)[..., 1:].float()
+    pos = (
+        torch.arange(1, seq_len + 1, device=device, dtype=torch.float32) / float(EVENT_SEQUENCE_LENGTH_V4)
+    ).view(1, seq_len, 1)
+    active_u = active.unsqueeze(-1)
+    pos_feat = pos * active_u
+    latest_feat = latest_flag.unsqueeze(-1) * active_u
+    return torch.cat([tile_oh, seat_oh, kind_oh, pos_feat, latest_feat, active_u], dim=-1)
+
+
+def assemble_tile_planes_gpu(
+    tile_planes_u8: torch.Tensor,
+    tactical_planes_u16: torch.Tensor | None = None,
+) -> torch.Tensor:
+    base = tile_planes_u8.float().mul_(0.25)
+    if tactical_planes_u16 is None:
+        return base
+    tac = tactical_planes_u16.float().mul_(0.001)
+    return torch.cat([base, tac], dim=1)
+
+
+class OracleValueNet(nn.Module):
+    """Training-only Asymmetric Oracle Critic (Suphx-style), compatible with both v3 and v4 actors.
+
+    Sees actor's tile planes (24 for v3, 34 for v4) + 8 oracle planes (3 opponents' concealed hands,
+    live wall counts, 3 opponents' 8-fan waits, self 8-fan waits) + actor/oracle scalars
+    + event sequence. Decoupled from actor and never exported to ONNX.
     """
 
     def __init__(
@@ -94,19 +146,21 @@ class OracleValueNet(nn.Module):
         oracle_tile_planes: int = ORACLE_TILE_PLANE_COUNT,
         actor_scalars: int = SCALAR_FEATURE_COUNT,
         oracle_scalars: int = ORACLE_SCALAR_COUNT,
+        event_feature_count: int = DISCARD_EVENT_FEATURE_COUNT,
         channels: int = 96,
     ) -> None:
         super().__init__()
+        enc_channels = min(max(channels, 64), 128)
         self.tile_encoder = SuitFusionTileEncoder(
             tile_plane_count=actor_tile_planes + oracle_tile_planes,
             embedding_size=256,
-            channels=channels,
+            channels=enc_channels,
             use_attention=True,
         )
         self.seq_encoder = GRUDiscardSequenceEncoder(
-            event_feature_count=DISCARD_EVENT_FEATURE_COUNT,
+            event_feature_count=event_feature_count,
             embedding_size=128,
-            hidden_size=64,
+            hidden_size=96 if event_feature_count >= EVENT_FEATURE_COUNT_V4 else 64,
             num_layers=1,
         )
         self.scalar_encoder = nn.Sequential(
@@ -141,6 +195,55 @@ class OracleValueNet(nn.Module):
         return self.value_head(fused).squeeze(-1)
 
 
+class OracleReplayBuffer:
+    """FIFO multi-iteration replay buffer for OracleValueNet to eliminate single-iter hand overfitting."""
+
+    def __init__(self, max_iters: int = 5) -> None:
+        self.max_iters = max(1, int(max_iters))
+        self._shards: deque[dict[str, np.ndarray]] = deque(maxlen=self.max_iters)
+
+    def push(
+        self,
+        rollout: dict[str, np.ndarray],
+        target_values: np.ndarray,
+    ) -> None:
+        shard: dict[str, np.ndarray] = {
+            "tile_planes_u8": np.array(rollout["tile_planes_u8"], copy=True),
+            "oracle_tile_planes_u8": np.array(rollout["oracle_tile_planes_u8"], copy=True),
+            "scalar_features": np.array(rollout["scalar_features"], copy=True),
+            "oracle_scalars": np.array(rollout["oracle_scalars"], copy=True),
+            "discard_seq_compact": np.array(rollout["discard_seq_compact"], copy=True),
+            "target_value": np.array(target_values, dtype=np.float32, copy=True),
+        }
+        if "tactical_planes_u16" in rollout:
+            shard["tactical_planes_u16"] = np.array(rollout["tactical_planes_u16"], copy=True)
+        self._shards.append(shard)
+
+    def __len__(self) -> int:
+        return sum(int(s["target_value"].shape[0]) for s in self._shards)
+
+    def num_shards(self) -> int:
+        return len(self._shards)
+
+    def merged(self) -> dict[str, np.ndarray]:
+        if len(self._shards) == 1:
+            return self._shards[0]
+        keys = list(self._shards[0].keys())
+        return {k: np.concatenate([s[k] for s in self._shards], axis=0) for k in keys}
+
+
+def compute_pfsp_weights(pool_ids: list[int], ema_deltas: dict[int, float]) -> list[float]:
+    """Prioritized Fictitious Self-Play weights: sample harder opponents more often."""
+    weights: list[float] = []
+    for mid in pool_ids:
+        delta = float(ema_deltas.get(mid, 0.0))
+        x = max(-10.0, min(10.0, delta / 8.0))
+        p_win = 1.0 / (1.0 + math.exp(-x))
+        w = (1.0 - p_win) ** 2 + 0.10
+        weights.append(round(w, 4))
+    return weights
+
+
 class GpuInferServer:
     """Persistent Unix-socket or TCP-loopback batched GPU inference server for Rust ppo_rollout."""
 
@@ -154,9 +257,11 @@ class GpuInferServer:
         ref_model: nn.Module,
         max_pool_models: int = 8,
         use_tcp: bool | None = None,
+        feature_version: int = 3,
     ) -> None:
         self.socket_path = socket_path
         self.use_tcp = (os.name != "posix" or socket_path is None) if use_tcp is None else use_tcp
+        self.feature_version = 4 if int(feature_version) >= 4 else 3
         self.endpoint_str = ""
         self.device = device
         self.amp_enabled = amp_enabled
@@ -168,6 +273,7 @@ class GpuInferServer:
             1: ref_model,
         }
         self._pool_ids: list[int] = []
+        self._pool_ema_delta: dict[int, float] = {}
         self._next_pool_id = 2
         self._stop = threading.Event()
         self._server_sock: socket.socket | None = None
@@ -221,14 +327,39 @@ class GpuInferServer:
             self._next_pool_id += 1
             self._models[model_id] = snap
             self._pool_ids.append(model_id)
+            self._pool_ema_delta[model_id] = 0.0
             while len(self._pool_ids) > self.max_pool_models:
                 stale = self._pool_ids.pop(0)
                 self._models.pop(stale, None)
+                self._pool_ema_delta.pop(stale, None)
             return model_id
 
     def pool_gpu_ids(self) -> list[int]:
         with self._lock:
             return list(self._pool_ids)
+
+    def update_pool_pfsp(self, pool_model_mean_deltas: dict[str, Any] | None) -> None:
+        if not isinstance(pool_model_mean_deltas, dict):
+            return
+        with self._lock:
+            for key, stats in pool_model_mean_deltas.items():
+                if not isinstance(key, str) or not key.startswith("gpu:"):
+                    continue
+                try:
+                    mid = int(key.split(":", 1)[1])
+                except ValueError:
+                    continue
+                if mid not in self._pool_ema_delta:
+                    continue
+                if isinstance(stats, list | tuple) and len(stats) >= 2 and int(stats[0]) > 0:
+                    mean_delta = float(stats[1])
+                    self._pool_ema_delta[mid] = 0.7 * self._pool_ema_delta[mid] + 0.3 * mean_delta
+
+    def pool_gpu_ids_and_weights(self) -> tuple[list[int], list[float]]:
+        with self._lock:
+            ids = list(self._pool_ids)
+            weights = compute_pfsp_weights(ids, self._pool_ema_delta)
+            return ids, weights
 
     def _recv_exact(self, conn: socket.socket, nbytes: int, buf: bytearray) -> bool:
         if len(buf) < nbytes:
@@ -244,10 +375,17 @@ class GpuInferServer:
 
     def _serve_loop(self) -> None:
         assert self._server_sock is not None
+        is_v4 = self.feature_version >= 4
+        item_bytes = WIRE_ITEM_BYTES_V4 if is_v4 else WIRE_ITEM_BYTES_V3
         header_buf = bytearray(8)
-        body_buf = bytearray(256 * WIRE_ITEM_BYTES)
-        plane_bytes = TILE_PLANE_COUNT * TILE_KIND_COUNT
-        scalar_end = plane_bytes + SCALAR_FEATURE_COUNT * 4
+        body_buf = bytearray(256 * item_bytes)
+        if is_v4:
+            discrete_bytes = TILE_DISCRETE_PLANE_COUNT_V4 * TILE_KIND_COUNT
+            tactical_end = discrete_bytes + TILE_TACTICAL_PLANE_COUNT_V4 * TILE_KIND_COUNT * 2
+            scalar_end = tactical_end + SCALAR_FEATURE_COUNT_V4 * 4
+        else:
+            plane_bytes = TILE_PLANE_COUNT * TILE_KIND_COUNT
+            scalar_end = plane_bytes + SCALAR_FEATURE_COUNT * 4
 
         while not self._stop.is_set():
             try:
@@ -269,28 +407,51 @@ class GpuInferServer:
                     model_id, batch_size = struct.unpack_from("<II", header_buf, 0)
                     if batch_size == 0:
                         break
-                    total_bytes = batch_size * WIRE_ITEM_BYTES
+                    total_bytes = batch_size * item_bytes
                     if not self._recv_exact(conn, total_bytes, body_buf):
                         break
 
                     raw = np.frombuffer(body_buf, dtype=np.uint8, count=total_bytes).reshape(
-                        batch_size, WIRE_ITEM_BYTES
+                        batch_size, item_bytes
                     )
-                    planes_np = np.ascontiguousarray(raw[:, :plane_bytes]).reshape(
-                        batch_size, TILE_PLANE_COUNT, TILE_KIND_COUNT
-                    )
-                    scalars_np = np.ascontiguousarray(raw[:, plane_bytes:scalar_end]).view("<f4").reshape(
-                        batch_size, SCALAR_FEATURE_COUNT
-                    )
-                    seq_np = np.ascontiguousarray(raw[:, scalar_end:]).reshape(
-                        batch_size, DISCARD_SEQUENCE_LENGTH, 3
-                    )
+                    if is_v4:
+                        planes_np = np.ascontiguousarray(raw[:, :discrete_bytes]).reshape(
+                            batch_size, TILE_DISCRETE_PLANE_COUNT_V4, TILE_KIND_COUNT
+                        )
+                        tactical_np = np.ascontiguousarray(raw[:, discrete_bytes:tactical_end]).view("<u2").reshape(
+                            batch_size, TILE_TACTICAL_PLANE_COUNT_V4, TILE_KIND_COUNT
+                        )
+                        scalars_np = np.ascontiguousarray(raw[:, tactical_end:scalar_end]).view("<f4").reshape(
+                            batch_size, SCALAR_FEATURE_COUNT_V4
+                        )
+                        seq_np = np.ascontiguousarray(raw[:, scalar_end:]).reshape(
+                            batch_size, EVENT_SEQUENCE_LENGTH_V4, 4
+                        )
+                    else:
+                        planes_np = np.ascontiguousarray(raw[:, :plane_bytes]).reshape(
+                            batch_size, TILE_PLANE_COUNT, TILE_KIND_COUNT
+                        )
+                        tactical_np = None
+                        scalars_np = np.ascontiguousarray(raw[:, plane_bytes:scalar_end]).view("<f4").reshape(
+                            batch_size, SCALAR_FEATURE_COUNT
+                        )
+                        seq_np = np.ascontiguousarray(raw[:, scalar_end:]).reshape(
+                            batch_size, DISCARD_SEQUENCE_LENGTH, 3
+                        )
 
                     with self._lock:
                         net = self._models.get(model_id, self._models[0])
 
                     with torch.inference_mode():
-                        tp = torch.from_numpy(planes_np).to(self.device, dtype=torch.float32, non_blocking=True).mul_(0.25)
+                        tp_u8 = torch.from_numpy(planes_np).to(self.device, non_blocking=True)
+                        tac_u16 = (
+                            torch.from_numpy(tactical_np.astype(np.int32, copy=False)).to(
+                                self.device, non_blocking=True
+                            )
+                            if tactical_np is not None
+                            else None
+                        )
+                        tp = assemble_tile_planes_gpu(tp_u8, tac_u16)
                         sc = torch.from_numpy(scalars_np).to(self.device, dtype=torch.float32, non_blocking=True)
                         seq_u8 = torch.from_numpy(seq_np).to(self.device, non_blocking=True)
                         ds = decode_discard_sequence_gpu(seq_u8)
@@ -399,15 +560,22 @@ def load_rollout_shards(rollout_dir: Path) -> tuple[dict[str, np.ndarray], dict[
     if n <= 0:
         raise RuntimeError(f"Rollout produced 0 steps in {rollout_dir}")
 
+    feature_version = int(manifest.get("feature_version", 3))
+    is_v4 = feature_version >= 4 or int(manifest.get("tile_plane_count", TILE_PLANE_COUNT)) >= TILE_PLANE_COUNT_V4
+    discrete_planes = TILE_DISCRETE_PLANE_COUNT_V4 if is_v4 else TILE_PLANE_COUNT
+    scalar_count = SCALAR_FEATURE_COUNT_V4 if is_v4 else SCALAR_FEATURE_COUNT
+    seq_len = int(manifest.get("discard_seq_len", EVENT_SEQUENCE_LENGTH_V4 if is_v4 else DISCARD_SEQUENCE_LENGTH))
+    seq_cols = int(manifest.get("discard_seq_cols", 4 if is_v4 else 3))
+
     data: dict[str, np.ndarray] = {
         "tile_planes_u8": np.fromfile(rollout_dir / "tile_planes.bin", dtype=np.uint8).reshape(
-            n, TILE_PLANE_COUNT, TILE_KIND_COUNT
+            n, discrete_planes, TILE_KIND_COUNT
         ),
         "scalar_features": np.fromfile(rollout_dir / "scalar_features.bin", dtype="<f4").reshape(
-            n, SCALAR_FEATURE_COUNT
+            n, scalar_count
         ),
         "discard_seq_compact": np.fromfile(rollout_dir / "discard_seq.bin", dtype=np.uint8).reshape(
-            n, DISCARD_SEQUENCE_LENGTH, 3
+            n, seq_len, seq_cols
         ),
         "legal_mask": np.fromfile(rollout_dir / "legal_mask.bin", dtype=np.uint8)
         .reshape(n, TILE_KIND_COUNT)
@@ -431,6 +599,14 @@ def load_rollout_shards(rollout_dir: Path) -> tuple[dict[str, np.ndarray], dict[
         .reshape(n, 3)
         .astype(np.bool_),
     }
+    if is_v4 and (rollout_dir / "tactical_planes.bin").is_file():
+        data["tactical_planes_u16"] = np.fromfile(
+            rollout_dir / "tactical_planes.bin", dtype="<u2"
+        ).reshape(n, TILE_TACTICAL_PLANE_COUNT_V4, TILE_KIND_COUNT)
+    if (rollout_dir / "opp_fan_threat.bin").is_file():
+        data["opp_fan_threat"] = np.fromfile(
+            rollout_dir / "opp_fan_threat.bin", dtype="<f4"
+        ).reshape(n, 3)
 
     oracle_planes_path = rollout_dir / "oracle_tile_planes.bin"
     if oracle_planes_path.is_file():
@@ -452,11 +628,13 @@ def load_rollout_shards(rollout_dir: Path) -> tuple[dict[str, np.ndarray], dict[
 
 
 def set_ppo_train_mode(model: nn.Module) -> None:
-    """Enable training mode while keeping Dropout deterministic so rollout/update log-probs align."""
+    """Enable training mode while keeping all Dropout deterministic so rollout/update log-probs align."""
     model.train()
     for module in model.modules():
         if isinstance(module, nn.Dropout):
             module.eval()
+        elif hasattr(module, "dropout") and isinstance(module.dropout, float) and module.dropout > 0.0:
+            module.dropout = 0.0
 
 
 def eval_multi_head_policy(
@@ -592,6 +770,18 @@ def compute_ppo_minibatch_losses(
         else:
             risk_loss = torch.zeros_like(value_loss)
 
+        fan_threat_loss = torch.zeros_like(value_loss)
+        if "opponent_fan_threat" in policy_outputs and "opp_fan_threat" in batch:
+            threat_mask = batch["opp_risk_mask"]
+            if torch.any(threat_mask):
+                threat_err = F.huber_loss(
+                    policy_outputs["opponent_fan_threat"].float(),
+                    batch["opp_fan_threat"],
+                    delta=1.0,
+                    reduction="none",
+                )
+                fan_threat_loss = threat_err[threat_mask].mean()
+
         hu_log_p = F.log_softmax(policy_outputs["hu_logits"].float(), dim=-1)
         with torch.no_grad():
             ref_hu_log_p = F.log_softmax(ref_outputs["hu_logits"].float(), dim=-1)
@@ -602,6 +792,7 @@ def compute_ppo_minibatch_losses(
             + 0.25 * fan_loss
             + 0.35 * qfan_loss
             + 0.5 * (tenpai_loss + risk_loss)
+            + 0.25 * fan_threat_loss
             + 0.5 * hu_kl
         )
         vf_term = 0.0 if use_external_critic else vf_coef * value_loss
@@ -628,7 +819,7 @@ def compute_ppo_minibatch_losses(
 
 
 def export_onnx_checkpoint(
-    model: LightweightActor,
+    model: nn.Module,
     model_config: ModelConfig,
     output_path: Path,
     checkpoint_label: Path,
@@ -636,7 +827,7 @@ def export_onnx_checkpoint(
     opset: int = 18,
     prefer_single_file: bool = True,
 ) -> None:
-    """Export LightweightActor to ONNX + manifest.json cleanly on CPU."""
+    """Export actor model (v3 LightweightActor or v4 GuobiaoTransformerActor) to ONNX + manifest.json."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     data_file = output_path.with_suffix(output_path.suffix + ".data")
     if data_file.exists():
@@ -726,7 +917,7 @@ def export_onnx_checkpoint(
 
 def save_ppo_checkpoint(
     path: Path,
-    model: LightweightActor,
+    model: nn.Module,
     model_config: ModelConfig,
     metadata: dict[str, Any],
     optimizer: torch.optim.Optimizer,
@@ -739,6 +930,7 @@ def save_ppo_checkpoint(
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
+    is_v4 = model_config.arch_version >= 4 or model_config.tile_plane_count >= TILE_PLANE_COUNT_V4
     payload: dict[str, Any] = {
         "model_state": model.state_dict(),
         "optimizer_state": optimizer.state_dict(),
@@ -747,7 +939,7 @@ def save_ppo_checkpoint(
         "iteration": iteration,
         "best_arena_delta": best_arena_delta,
         "metrics": metrics,
-        "training_source": "ppo_v4",
+        "training_source": "ppo_v5" if is_v4 else "ppo_v4",
         "created_at_utc": datetime.now(UTC).isoformat(),
     }
     if oracle_critic is not None:
@@ -758,7 +950,7 @@ def save_ppo_checkpoint(
     tmp_path.replace(path)
 
 
-def load_init_checkpoint(path: Path, device: torch.device) -> tuple[LightweightActor, ModelConfig, dict[str, Any]]:
+def load_init_checkpoint(path: Path, device: torch.device) -> tuple[nn.Module, ModelConfig, dict[str, Any]]:
     ckpt = torch.load(path, map_location=device, weights_only=False)
     model_config = ModelConfig.from_dict(ckpt.get("model_config", {}))
     model = build_model(model_config).to(device)
@@ -768,7 +960,7 @@ def load_init_checkpoint(path: Path, device: torch.device) -> tuple[LightweightA
 
 
 def build_optimizer(
-    model: LightweightActor,
+    model: nn.Module,
     policy_lr: float,
     value_lr: float,
     weight_decay: float,
@@ -845,6 +1037,8 @@ def run_rust_rollout(
     infer_socket: str | Path | None = None,
     infer_batch: int = 64,
     pool_gpu_ids: list[int] | None = None,
+    pool_gpu_weights: list[float] | None = None,
+    feature_version: int = 3,
 ) -> None:
     if output_dir.exists():
         shutil.rmtree(output_dir)
@@ -873,6 +1067,8 @@ def run_rust_rollout(
         f"{self_play_ratio:.4f}",
         "--anchor-ratio",
         f"{anchor_ratio:.4f}",
+        "--feature-version",
+        str(4 if int(feature_version) >= 4 else 3),
     ]
     if duplicate_1v3:
         cmd.append("--duplicate-1v3")
@@ -880,6 +1076,8 @@ def run_rust_rollout(
         cmd.extend(["--infer-socket", str(infer_socket), "--infer-batch", str(infer_batch)])
         if pool_gpu_ids:
             cmd.extend(["--pool-gpu-ids", ",".join(str(x) for x in pool_gpu_ids)])
+            if pool_gpu_weights and len(pool_gpu_weights) == len(pool_gpu_ids):
+                cmd.extend(["--pool-gpu-weights", ",".join(f"{w:.4f}" for w in pool_gpu_weights)])
     elif pool_dir is not None and pool_dir.is_dir():
         cmd.extend(["--opponent-pool", str(pool_dir)])
     subprocess.run(cmd, check=True)
@@ -946,13 +1144,17 @@ def predict_oracle_values_gpu(
     device: torch.device,
     amp_enabled: bool,
     amp_dtype: torch.dtype | None,
+    tactical_planes_u16_gpu: torch.Tensor | None = None,
 ) -> np.ndarray:
     oracle_critic.eval()
     n = int(tile_planes_u8_gpu.shape[0])
     preds = np.empty(n, dtype=np.float32)
     for start in range(0, n, batch_size):
         end = min(n, start + batch_size)
-        tp = tile_planes_u8_gpu[start:end].float().mul_(0.25)
+        tp = assemble_tile_planes_gpu(
+            tile_planes_u8_gpu[start:end],
+            tactical_planes_u16_gpu[start:end] if tactical_planes_u16_gpu is not None else None,
+        )
         op = oracle_planes_u8_gpu[start:end].float().mul_(0.25)
         sc = scalar_features_gpu[start:end]
         os_ = oracle_scalars_gpu[start:end]
@@ -968,8 +1170,8 @@ def predict_oracle_values_gpu(
 
 
 def run_ppo_epoch_updates(
-    model: LightweightActor,
-    ref_model: LightweightActor,
+    model: nn.Module,
+    ref_model: nn.Module,
     optimizer: torch.optim.Optimizer,
     rollout: dict[str, np.ndarray],
     device: torch.device,
@@ -993,8 +1195,10 @@ def run_ppo_epoch_updates(
     rng: np.random.Generator,
     oracle_critic: OracleValueNet | None = None,
     oracle_optimizer: torch.optim.Optimizer | None = None,
-    oracle_epochs: int = 6,
+    oracle_epochs: int = 2,
     counterfactual_coef: float = 0.75,
+    oracle_replay_buffer: OracleReplayBuffer | None = None,
+    oracle_mc_mix: float = 0.70,
 ) -> dict[str, float]:
     n = int(rollout["head_type"].shape[0])
     has_oracle = (
@@ -1006,6 +1210,11 @@ def run_ppo_epoch_updates(
 
     # Pre-stage compact rollout tensors on GPU once -> zero PCIe transfer overhead across epochs!
     tp_u8_gpu = torch.from_numpy(rollout["tile_planes_u8"]).to(device=device, non_blocking=True)
+    tac_u16_gpu: torch.Tensor | None = None
+    if "tactical_planes_u16" in rollout:
+        tac_u16_gpu = torch.from_numpy(
+            rollout["tactical_planes_u16"].astype(np.int32, copy=False)
+        ).to(device=device, non_blocking=True)
     sc_gpu = torch.from_numpy(rollout["scalar_features"]).to(device=device, dtype=torch.float32, non_blocking=True)
     seq_u8_gpu = torch.from_numpy(rollout["discard_seq_compact"]).to(device=device, non_blocking=True)
     legal_mask_gpu = torch.from_numpy(rollout["legal_mask"]).to(device=device, non_blocking=True)
@@ -1019,6 +1228,11 @@ def run_ppo_epoch_updates(
     opp_tenpai_gpu = torch.from_numpy(rollout["opp_tenpai"]).to(device=device, dtype=torch.float32, non_blocking=True)
     opp_risk_gpu = torch.from_numpy(rollout["opp_risk"]).to(device=device, dtype=torch.float32, non_blocking=True)
     opp_risk_mask_gpu = torch.from_numpy(rollout["opp_risk_mask"]).to(device=device, non_blocking=True)
+    opp_fan_threat_gpu: torch.Tensor | None = None
+    if "opp_fan_threat" in rollout:
+        opp_fan_threat_gpu = torch.from_numpy(rollout["opp_fan_threat"]).to(
+            device=device, dtype=torch.float32, non_blocking=True
+        )
 
     oracle_planes_u8_gpu: torch.Tensor | None = None
     oracle_scalars_gpu: torch.Tensor | None = None
@@ -1041,6 +1255,7 @@ def run_ppo_epoch_updates(
             device=device,
             amp_enabled=amp_enabled,
             amp_dtype=amp_dtype,
+            tactical_planes_u16_gpu=tac_u16_gpu,
         )
     else:
         critic_values_np = rollout["value_pred"]
@@ -1053,6 +1268,7 @@ def run_ppo_epoch_updates(
         gae_lambda=gae_lambda,
     )
     oracle_ev = compute_explained_variance(returns_np, critic_values_np)
+    oracle_outcome_ev = compute_explained_variance(rollout["outcome_value"], critic_values_np)
     actor_ev = compute_explained_variance(returns_np, rollout["value_pred"])
 
     if "seat_baseline" in rollout and "match_mode" in rollout and counterfactual_coef > 0.0:
@@ -1072,50 +1288,105 @@ def run_ppo_epoch_updates(
 
     advantages_gpu = torch.from_numpy(advantages_norm).to(device=device, dtype=torch.float32, non_blocking=True)
     returns_gpu = torch.from_numpy(returns_np).to(device=device, dtype=torch.float32, non_blocking=True)
-    old_oracle_v_gpu = (
-        torch.from_numpy(critic_values_np).to(device=device, dtype=torch.float32, non_blocking=True)
-        if has_oracle
-        else None
-    )
 
-    # 1. Train Asymmetric Oracle Critic on GPU (completely decoupled from actor weights)
+    # 1. Train Asymmetric Oracle Critic (with multi-iter FIFO replay buffer when supplied)
     oracle_vf_loss_sum = 0.0
     oracle_batches = 0
     if has_oracle:
         assert oracle_critic is not None and oracle_optimizer is not None
-        assert oracle_planes_u8_gpu is not None and oracle_scalars_gpu is not None and old_oracle_v_gpu is not None
-        oracle_critic.train()
-        for _ in range(max(1, oracle_epochs)):
-            perm_t = torch.randperm(n, device=device)
-            for start in range(0, n, minibatch_size):
-                idx = perm_t[start : start + minibatch_size]
-                if idx.shape[0] < 16:
-                    continue
-                tp = tp_u8_gpu[idx].float().mul_(0.25)
-                op = oracle_planes_u8_gpu[idx].float().mul_(0.25)
-                sc = sc_gpu[idx]
-                os_ = oracle_scalars_gpu[idx]
-                ds = decode_discard_sequence_gpu(seq_u8_gpu[idx])
-                ret_b = returns_gpu[idx]
-                old_v_b = old_oracle_v_gpu[idx]
+        assert oracle_planes_u8_gpu is not None and oracle_scalars_gpu is not None
+        mc_mix = 1.0 if critic_only else min(max(float(oracle_mc_mix), 0.0), 1.0)
+        oracle_target_np = (
+            mc_mix * rollout["outcome_value"].astype(np.float32, copy=False)
+            + (1.0 - mc_mix) * returns_np.astype(np.float32, copy=False)
+        ).astype(np.float32, copy=False)
 
-                oracle_optimizer.zero_grad(set_to_none=True)
-                with torch.autocast(
-                    device_type=device.type,
-                    dtype=amp_dtype,
-                    enabled=amp_enabled and amp_dtype is not None,
-                ):
-                    pred_v = oracle_critic(tp, op, sc, os_, ds).float()
-                v_clipped = old_v_b + (pred_v - old_v_b).clamp(-value_clip_eps, value_clip_eps)
-                l_unclipped = F.huber_loss(pred_v, ret_b, delta=1.0, reduction="none")
-                l_clipped = F.huber_loss(v_clipped, ret_b, delta=1.0, reduction="none")
-                o_loss = torch.max(l_unclipped, l_clipped).mean()
-                if torch.isfinite(o_loss):
-                    o_loss.backward()
-                    torch.nn.utils.clip_grad_norm_(oracle_critic.parameters(), max_grad_norm)
-                    oracle_optimizer.step()
-                    oracle_vf_loss_sum += float(o_loss.item())
-                    oracle_batches += 1
+        oracle_critic.train()
+        oracle_mb = max(minibatch_size, 2048)
+        if oracle_replay_buffer is not None:
+            oracle_replay_buffer.push(rollout, oracle_target_np)
+            buf = oracle_replay_buffer.merged()
+            buf_n = int(buf["target_value"].shape[0])
+            buf_has_tac = "tactical_planes_u16" in buf
+            for _ in range(max(1, oracle_epochs)):
+                perm_np = rng.permutation(buf_n)
+                for start in range(0, buf_n, oracle_mb):
+                    idx_np = perm_np[start : start + oracle_mb]
+                    if idx_np.shape[0] < 16:
+                        continue
+                    tp_u8_b = torch.from_numpy(buf["tile_planes_u8"][idx_np]).to(device=device, non_blocking=True)
+                    tac_b = (
+                        torch.from_numpy(buf["tactical_planes_u16"][idx_np].astype(np.int32, copy=False)).to(
+                            device=device, non_blocking=True
+                        )
+                        if buf_has_tac
+                        else None
+                    )
+                    tp = assemble_tile_planes_gpu(tp_u8_b, tac_b)
+                    op = torch.from_numpy(buf["oracle_tile_planes_u8"][idx_np]).to(
+                        device=device, non_blocking=True
+                    ).float().mul_(0.25)
+                    sc = torch.from_numpy(buf["scalar_features"][idx_np]).to(
+                        device=device, dtype=torch.float32, non_blocking=True
+                    )
+                    os_ = torch.from_numpy(buf["oracle_scalars"][idx_np]).to(
+                        device=device, dtype=torch.float32, non_blocking=True
+                    )
+                    ds = decode_discard_sequence_gpu(
+                        torch.from_numpy(buf["discard_seq_compact"][idx_np]).to(device=device, non_blocking=True)
+                    )
+                    target_b = torch.from_numpy(buf["target_value"][idx_np]).to(
+                        device=device, dtype=torch.float32, non_blocking=True
+                    )
+
+                    oracle_optimizer.zero_grad(set_to_none=True)
+                    with torch.autocast(
+                        device_type=device.type,
+                        dtype=amp_dtype,
+                        enabled=amp_enabled and amp_dtype is not None,
+                    ):
+                        pred_v = oracle_critic(tp, op, sc, os_, ds).float()
+                    o_loss = F.huber_loss(pred_v, target_b, delta=1.0)
+                    if torch.isfinite(o_loss):
+                        o_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(oracle_critic.parameters(), max_grad_norm)
+                        oracle_optimizer.step()
+                        oracle_vf_loss_sum += float(o_loss.item())
+                        oracle_batches += 1
+        else:
+            oracle_target_gpu = torch.from_numpy(oracle_target_np).to(
+                device=device, dtype=torch.float32, non_blocking=True
+            )
+            for _ in range(max(1, oracle_epochs)):
+                perm_t = torch.randperm(n, device=device)
+                for start in range(0, n, oracle_mb):
+                    idx = perm_t[start : start + oracle_mb]
+                    if idx.shape[0] < 16:
+                        continue
+                    tp = assemble_tile_planes_gpu(
+                        tp_u8_gpu[idx],
+                        tac_u16_gpu[idx] if tac_u16_gpu is not None else None,
+                    )
+                    op = oracle_planes_u8_gpu[idx].float().mul_(0.25)
+                    sc = sc_gpu[idx]
+                    os_ = oracle_scalars_gpu[idx]
+                    ds = decode_discard_sequence_gpu(seq_u8_gpu[idx])
+                    target_b = oracle_target_gpu[idx]
+
+                    oracle_optimizer.zero_grad(set_to_none=True)
+                    with torch.autocast(
+                        device_type=device.type,
+                        dtype=amp_dtype,
+                        enabled=amp_enabled and amp_dtype is not None,
+                    ):
+                        pred_v = oracle_critic(tp, op, sc, os_, ds).float()
+                    o_loss = F.huber_loss(pred_v, target_b, delta=1.0)
+                    if torch.isfinite(o_loss):
+                        o_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(oracle_critic.parameters(), max_grad_norm)
+                        oracle_optimizer.step()
+                        oracle_vf_loss_sum += float(o_loss.item())
+                        oracle_batches += 1
 
     # 2. Train Actor Policy (and auxiliary heads) via Clipped PPO
     set_ppo_train_mode(model)
@@ -1146,7 +1417,10 @@ def run_ppo_epoch_updates(
             if idx.shape[0] < 16:
                 continue
 
-            tile_planes = tp_u8_gpu[idx].float().mul_(0.25)
+            tile_planes = assemble_tile_planes_gpu(
+                tp_u8_gpu[idx],
+                tac_u16_gpu[idx] if tac_u16_gpu is not None else None,
+            )
             scalar_features = sc_gpu[idx]
             discard_sequence = decode_discard_sequence_gpu(seq_u8_gpu[idx])
 
@@ -1165,6 +1439,8 @@ def run_ppo_epoch_updates(
                 "opp_risk": opp_risk_gpu[idx],
                 "opp_risk_mask": opp_risk_mask_gpu[idx],
             }
+            if opp_fan_threat_gpu is not None:
+                batch["opp_fan_threat"] = opp_fan_threat_gpu[idx]
 
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(
@@ -1218,6 +1494,8 @@ def run_ppo_epoch_updates(
     result = {k: v / denom for k, v in sums.items()}
     result["oracle_value_loss"] = oracle_vf_loss_sum / max(1, oracle_batches)
     result["oracle_ev"] = oracle_ev
+    result["oracle_outcome_ev"] = oracle_outcome_ev
+    result["oracle_buf_shards"] = float(oracle_replay_buffer.num_shards() if oracle_replay_buffer is not None else 1)
     result["actor_ev"] = actor_ev
     result["epochs_run"] = float(epochs_run)
     result["first_logp_diff_mean"] = first_batch_logp_diff_mean
@@ -1235,8 +1513,14 @@ def resolve_device(requested: str) -> torch.device:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Guobiao 8-fan Mahjong PPO Self-Play Trainer (v4)")
+    parser = argparse.ArgumentParser(description="Guobiao 8-fan Mahjong PPO Self-Play Trainer (v4/v5)")
     parser.add_argument("--init-checkpoint", type=Path, required=True)
+    parser.add_argument(
+        "--anchor-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional separate frozen anchor opponent for duplicate rollout & arena eval (defaults to --init-checkpoint).",
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--rollout-bin", type=Path, required=True)
     parser.add_argument("--arena-bin", type=Path, required=True)
@@ -1253,17 +1537,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--anchor-ratio", type=float, default=0.50)
     parser.add_argument("--duplicate-1v3", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--oracle-critic", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--oracle-replay-iters", type=int, default=5)
+    parser.add_argument("--oracle-mc-mix", type=float, default=0.70)
+    parser.add_argument("--pfsp", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--gpu-rollout", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--counterfactual-coef", type=float, default=0.75)
     parser.add_argument("--critic-warmup-iters", type=int, default=5)
     parser.add_argument("--ppo-epochs", type=int, default=4)
-    parser.add_argument("--oracle-epochs", type=int, default=6)
+    parser.add_argument("--oracle-epochs", type=int, default=2)
     parser.add_argument("--minibatch-size", type=int, default=4096)
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--lr-min", type=float, default=5e-6)
     parser.add_argument("--value-lr", type=float, default=1.5e-4)
-    parser.add_argument("--oracle-lr", type=float, default=5e-4)
-    parser.add_argument("--oracle-lr-min", type=float, default=1e-4)
+    parser.add_argument("--oracle-lr", type=float, default=1.5e-4)
+    parser.add_argument("--oracle-lr-min", type=float, default=5e-5)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
@@ -1308,20 +1595,40 @@ def main() -> None:
     pool_dir.mkdir(parents=True, exist_ok=True)
     eval_dir.mkdir(parents=True, exist_ok=True)
 
-    print(
-        f"PPO v4 Init | device={device} amp={amp_dtype_name(amp_cfg)} "
-        f"gpu_rollout={use_gpu_rollout} oracle_critic={args.oracle_critic} dup1v3={args.duplicate_1v3} "
-        f"hands/iter={args.hands_per_iter} mb={args.minibatch_size} iters={args.iterations}",
-        flush=True,
-    )
-
     ref_model, model_config, metadata = load_init_checkpoint(args.init_checkpoint, device)
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
-    anchor_onnx = args.work_dir / "sft_v3_anchor.onnx"
-    export_onnx_checkpoint(ref_model, model_config, anchor_onnx, args.init_checkpoint)
+    feature_version = (
+        4
+        if (model_config.arch_version >= 4 or model_config.tile_plane_count >= TILE_PLANE_COUNT_V4)
+        else 3
+    )
+    trainer_tag = "PPO v5" if feature_version >= 4 else "PPO v4"
+
+    if args.anchor_checkpoint is not None and args.anchor_checkpoint.resolve() != args.init_checkpoint.resolve():
+        anchor_model, anchor_config, _ = load_init_checkpoint(args.anchor_checkpoint, device)
+        anchor_model.eval()
+        for p in anchor_model.parameters():
+            p.requires_grad_(False)
+        anchor_label = args.anchor_checkpoint
+    else:
+        anchor_model = ref_model
+        anchor_config = model_config
+        anchor_label = args.init_checkpoint
+
+    print(
+        f"{trainer_tag} Init | feat=v{feature_version} arch=v{model_config.arch_version} "
+        f"device={device} amp={amp_dtype_name(amp_cfg)} "
+        f"gpu_rollout={use_gpu_rollout} oracle_critic={args.oracle_critic}(buf={args.oracle_replay_iters}) "
+        f"pfsp={args.pfsp} dup1v3={args.duplicate_1v3} "
+        f"hands/iter={args.hands_per_iter} mb={args.minibatch_size} iters={args.iterations}",
+        flush=True,
+    )
+
+    anchor_onnx = args.work_dir / f"sft_v{feature_version}_anchor.onnx"
+    export_onnx_checkpoint(anchor_model, anchor_config, anchor_onnx, anchor_label, prefer_single_file=True)
 
     latest_ckpt = args.output_dir / "latest_ppo.pt"
     start_iter = 1
@@ -1332,12 +1639,14 @@ def main() -> None:
 
     oracle_critic: OracleValueNet | None = None
     oracle_optimizer: torch.optim.Optimizer | None = None
+    oracle_replay_buffer: OracleReplayBuffer | None = None
     if args.oracle_critic:
         oracle_critic = OracleValueNet(
             actor_tile_planes=model_config.tile_plane_count,
             oracle_tile_planes=ORACLE_TILE_PLANE_COUNT,
             actor_scalars=model_config.scalar_feature_count,
             oracle_scalars=ORACLE_SCALAR_COUNT,
+            event_feature_count=model_config.discard_event_feature_count,
             channels=model_config.channels,
         ).to(device)
         oracle_optimizer = torch.optim.AdamW(
@@ -1345,6 +1654,7 @@ def main() -> None:
             lr=args.oracle_lr,
             weight_decay=args.weight_decay,
         )
+        oracle_replay_buffer = OracleReplayBuffer(max_iters=args.oracle_replay_iters)
 
     if latest_ckpt.is_file():
         saved = torch.load(latest_ckpt, map_location=device, weights_only=False)
@@ -1375,11 +1685,12 @@ def main() -> None:
             amp_enabled=amp_cfg.enabled,
             amp_dtype=amp_cfg.dtype,
             learner_model=model,
-            ref_model=ref_model,
+            ref_model=anchor_model,
             max_pool_models=args.pool_size,
+            feature_version=feature_version,
         )
         infer_endpoint = gpu_server.start()
-        print(f"Started GPU batched inference server at {infer_endpoint}", flush=True)
+        print(f"Started GPU batched inference server (v{feature_version}) at {infer_endpoint}", flush=True)
 
     current_onnx = args.work_dir / "ppo_current.onnx"
     rollout_dir = args.work_dir / "rollout_latest"
@@ -1422,6 +1733,10 @@ def main() -> None:
 
             t_roll0 = time.perf_counter()
             if gpu_server is not None:
+                if args.pfsp:
+                    pool_ids, pool_weights = gpu_server.pool_gpu_ids_and_weights()
+                else:
+                    pool_ids, pool_weights = gpu_server.pool_gpu_ids(), None
                 run_rust_rollout(
                     args.rollout_bin,
                     "gpu:0",
@@ -1439,7 +1754,9 @@ def main() -> None:
                     duplicate_1v3=args.duplicate_1v3,
                     infer_socket=infer_endpoint,
                     infer_batch=args.infer_batch,
-                    pool_gpu_ids=gpu_server.pool_gpu_ids(),
+                    pool_gpu_ids=pool_ids,
+                    pool_gpu_weights=pool_weights,
+                    feature_version=feature_version,
                 )
             else:
                 run_rust_rollout(
@@ -1457,10 +1774,13 @@ def main() -> None:
                     self_play_ratio=args.self_play_ratio,
                     anchor_ratio=args.anchor_ratio,
                     duplicate_1v3=args.duplicate_1v3,
+                    feature_version=feature_version,
                 )
             rollout_secs = time.perf_counter() - t_roll0
 
             rollout_data, manifest = load_rollout_shards(rollout_dir)
+            if gpu_server is not None and args.pfsp:
+                gpu_server.update_pool_pfsp(manifest.get("pool_model_mean_deltas"))
 
             t_upd0 = time.perf_counter()
             update_stats = run_ppo_epoch_updates(
@@ -1490,6 +1810,8 @@ def main() -> None:
                 oracle_optimizer=oracle_optimizer,
                 oracle_epochs=args.oracle_epochs,
                 counterfactual_coef=args.counterfactual_coef,
+                oracle_replay_buffer=oracle_replay_buffer,
+                oracle_mc_mix=args.oracle_mc_mix,
             )
             update_secs = time.perf_counter() - t_upd0
             prev_entropy = update_stats["entropy"]
@@ -1517,7 +1839,7 @@ def main() -> None:
                 iteration % args.eval_interval == 0 or iteration == args.iterations
             ):
                 eval_onnx = args.work_dir / "ppo_eval.onnx"
-                export_onnx_checkpoint(model, model_config, eval_onnx, latest_ckpt)
+                export_onnx_checkpoint(model, model_config, eval_onnx, latest_ckpt, prefer_single_file=True)
                 eval_json = eval_dir / f"arena_iter_{iteration:04d}.json"
                 report = run_arena_eval(
                     args.arena_bin,
@@ -1548,7 +1870,7 @@ def main() -> None:
                     "avg_win_fan": float(cand.get("total_win_fan", 0)) / max(1, int(cand.get("wins", 0))),
                 }
                 print(
-                    f"[EVAL iter={iteration:04d}] vs SFT_v3 ({args.eval_deals} deals): "
+                    f"[EVAL iter={iteration:04d}] vs Anchor_v{feature_version} ({args.eval_deals} deals): "
                     f"delta={delta:+.3f} +- {ci95:.3f} (t={t_stat:+.2f}) "
                     f"W/T/L={arena_record['deals_won']}/{arena_record['deals_tied']}/{arena_record['deals_lost']} "
                     f"win={arena_record['win_rate']*100:.2f}% deal_in={arena_record['deal_in_rate']*100:.2f}% "
@@ -1576,7 +1898,7 @@ def main() -> None:
                         model_config,
                         best_onnx,
                         best_ckpt,
-                        prefer_single_file=False,
+                        prefer_single_file=True,
                     )
                     print(f"  -> Saved NEW BEST PPO model to {best_onnx} (delta={delta:+.3f})", flush=True)
 
