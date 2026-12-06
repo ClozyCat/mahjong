@@ -147,35 +147,45 @@ class OracleValueNet(nn.Module):
         actor_scalars: int = SCALAR_FEATURE_COUNT,
         oracle_scalars: int = ORACLE_SCALAR_COUNT,
         event_feature_count: int = DISCARD_EVENT_FEATURE_COUNT,
-        channels: int = 96,
+        channels: int = 64,
+        dropout: float = 0.25,
     ) -> None:
         super().__init__()
-        enc_channels = min(max(channels, 64), 128)
+        enc_channels = min(max(channels, 32), 64)
+        drop = min(max(float(dropout), 0.0), 0.5)
         self.tile_encoder = SuitFusionTileEncoder(
             tile_plane_count=actor_tile_planes + oracle_tile_planes,
-            embedding_size=256,
+            embedding_size=128,
             channels=enc_channels,
             use_attention=True,
         )
+        self.tile_drop = nn.Dropout(drop)
         self.seq_encoder = GRUDiscardSequenceEncoder(
             event_feature_count=event_feature_count,
-            embedding_size=128,
-            hidden_size=96 if event_feature_count >= EVENT_FEATURE_COUNT_V4 else 64,
+            embedding_size=64,
+            hidden_size=48,
             num_layers=1,
         )
+        self.seq_drop = nn.Dropout(drop)
         self.scalar_encoder = nn.Sequential(
-            nn.Linear(actor_scalars + oracle_scalars, 128),
+            nn.Linear(actor_scalars + oracle_scalars, 96),
             nn.SiLU(),
-            nn.LayerNorm(128),
-            nn.Linear(128, 128),
+            nn.LayerNorm(96),
+            nn.Dropout(drop),
+            nn.Linear(96, 64),
             nn.SiLU(),
-            nn.LayerNorm(128),
+            nn.LayerNorm(64),
+            nn.Dropout(drop),
         )
         self.value_head = nn.Sequential(
-            nn.Linear(256 + 128 + 128, 256),
+            nn.Linear(128 + 64 + 64, 128),
             nn.SiLU(),
-            nn.LayerNorm(256),
-            HeadMLP(256, 1, hidden_size=128),
+            nn.LayerNorm(128),
+            nn.Dropout(drop),
+            nn.Linear(128, 64),
+            nn.SiLU(),
+            nn.Dropout(drop * 0.5),
+            nn.Linear(64, 1),
         )
 
     def forward(
@@ -188,8 +198,8 @@ class OracleValueNet(nn.Module):
     ) -> torch.Tensor:
         planes = torch.cat([actor_tile_planes, oracle_tile_planes], dim=1)
         scalars = torch.cat([actor_scalars, oracle_scalars], dim=1)
-        tile_emb = self.tile_encoder(planes)
-        seq_emb = self.seq_encoder(discard_sequence)
+        tile_emb = self.tile_drop(self.tile_encoder(planes))
+        seq_emb = self.seq_drop(self.seq_encoder(discard_sequence))
         scalar_emb = self.scalar_encoder(scalars)
         fused = torch.cat([tile_emb, seq_emb, scalar_emb], dim=1)
         return self.value_head(fused).squeeze(-1)
@@ -1195,10 +1205,11 @@ def run_ppo_epoch_updates(
     rng: np.random.Generator,
     oracle_critic: OracleValueNet | None = None,
     oracle_optimizer: torch.optim.Optimizer | None = None,
-    oracle_epochs: int = 2,
+    oracle_epochs: int = 1,
     counterfactual_coef: float = 0.75,
     oracle_replay_buffer: OracleReplayBuffer | None = None,
-    oracle_mc_mix: float = 0.70,
+    oracle_mc_mix: float = 0.85,
+    oracle_subsample: float = 0.20,
 ) -> dict[str, float]:
     n = int(rollout["head_type"].shape[0])
     has_oracle = (
@@ -1289,8 +1300,9 @@ def run_ppo_epoch_updates(
     advantages_gpu = torch.from_numpy(advantages_norm).to(device=device, dtype=torch.float32, non_blocking=True)
     returns_gpu = torch.from_numpy(returns_np).to(device=device, dtype=torch.float32, non_blocking=True)
 
-    # 1. Train Asymmetric Oracle Critic (with multi-iter FIFO replay buffer when supplied)
+    # 1. Train Asymmetric Oracle Critic (with subsampled multi-iter FIFO replay buffer to prevent hand memorization)
     oracle_vf_loss_sum = 0.0
+    oracle_val_loss = 0.0
     oracle_batches = 0
     if has_oracle:
         assert oracle_critic is not None and oracle_optimizer is not None
@@ -1300,6 +1312,13 @@ def run_ppo_epoch_updates(
             mc_mix * rollout["outcome_value"].astype(np.float32, copy=False)
             + (1.0 - mc_mix) * returns_np.astype(np.float32, copy=False)
         ).astype(np.float32, copy=False)
+        oracle_val_loss = float(
+            F.huber_loss(
+                torch.from_numpy(critic_values_np.astype(np.float32, copy=False)),
+                torch.from_numpy(oracle_target_np),
+                delta=1.0,
+            ).item()
+        )
 
         oracle_critic.train()
         oracle_mb = max(minibatch_size, 2048)
@@ -1308,9 +1327,15 @@ def run_ppo_epoch_updates(
             buf = oracle_replay_buffer.merged()
             buf_n = int(buf["target_value"].shape[0])
             buf_has_tac = "tactical_planes_u16" in buf
+            sub = float(oracle_subsample)
+            if 0.0 < sub < 1.0:
+                min_steps = min(buf_n, max(16, int(n * 0.5)))
+                sample_n = min(buf_n, max(min_steps, int(buf_n * sub)))
+            else:
+                sample_n = buf_n
             for _ in range(max(1, oracle_epochs)):
-                perm_np = rng.permutation(buf_n)
-                for start in range(0, buf_n, oracle_mb):
+                perm_np = rng.permutation(buf_n)[:sample_n]
+                for start in range(0, sample_n, oracle_mb):
                     idx_np = perm_np[start : start + oracle_mb]
                     if idx_np.shape[0] < 16:
                         continue
@@ -1493,6 +1518,7 @@ def run_ppo_epoch_updates(
     denom = max(1, batches_run)
     result = {k: v / denom for k, v in sums.items()}
     result["oracle_value_loss"] = oracle_vf_loss_sum / max(1, oracle_batches)
+    result["oracle_val_loss"] = oracle_val_loss
     result["oracle_ev"] = oracle_ev
     result["oracle_outcome_ev"] = oracle_outcome_ev
     result["oracle_buf_shards"] = float(oracle_replay_buffer.num_shards() if oracle_replay_buffer is not None else 1)
@@ -1537,20 +1563,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--anchor-ratio", type=float, default=0.50)
     parser.add_argument("--duplicate-1v3", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--oracle-critic", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--oracle-replay-iters", type=int, default=5)
-    parser.add_argument("--oracle-mc-mix", type=float, default=0.70)
+    parser.add_argument("--oracle-replay-iters", type=int, default=10)
+    parser.add_argument("--oracle-mc-mix", type=float, default=0.85)
+    parser.add_argument("--oracle-subsample", type=float, default=0.20)
+    parser.add_argument("--oracle-channels", type=int, default=64)
+    parser.add_argument("--oracle-dropout", type=float, default=0.25)
+    parser.add_argument("--oracle-weight-decay", type=float, default=1e-2)
     parser.add_argument("--pfsp", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--gpu-rollout", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--counterfactual-coef", type=float, default=0.75)
-    parser.add_argument("--critic-warmup-iters", type=int, default=5)
+    parser.add_argument("--critic-warmup-iters", type=int, default=8)
     parser.add_argument("--ppo-epochs", type=int, default=4)
-    parser.add_argument("--oracle-epochs", type=int, default=2)
+    parser.add_argument("--oracle-epochs", type=int, default=1)
     parser.add_argument("--minibatch-size", type=int, default=4096)
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--lr-min", type=float, default=5e-6)
     parser.add_argument("--value-lr", type=float, default=1.5e-4)
-    parser.add_argument("--oracle-lr", type=float, default=1.5e-4)
-    parser.add_argument("--oracle-lr-min", type=float, default=5e-5)
+    parser.add_argument("--oracle-lr", type=float, default=1e-4)
+    parser.add_argument("--oracle-lr-min", type=float, default=3e-5)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
@@ -1647,12 +1677,13 @@ def main() -> None:
             actor_scalars=model_config.scalar_feature_count,
             oracle_scalars=ORACLE_SCALAR_COUNT,
             event_feature_count=model_config.discard_event_feature_count,
-            channels=model_config.channels,
+            channels=args.oracle_channels,
+            dropout=args.oracle_dropout,
         ).to(device)
         oracle_optimizer = torch.optim.AdamW(
             oracle_critic.parameters(),
             lr=args.oracle_lr,
-            weight_decay=args.weight_decay,
+            weight_decay=args.oracle_weight_decay,
         )
         oracle_replay_buffer = OracleReplayBuffer(max_iters=args.oracle_replay_iters)
 
@@ -1812,6 +1843,7 @@ def main() -> None:
                 counterfactual_coef=args.counterfactual_coef,
                 oracle_replay_buffer=oracle_replay_buffer,
                 oracle_mc_mix=args.oracle_mc_mix,
+                oracle_subsample=args.oracle_subsample,
             )
             update_secs = time.perf_counter() - t_upd0
             prev_entropy = update_stats["entropy"]
@@ -1951,7 +1983,8 @@ def main() -> None:
                 f"[{phase:6s} {iteration:04d}/{args.iterations}] "
                 f"steps={manifest['num_steps']:6d} ({iter_secs:4.1f}s: roll={rollout_secs:.1f}s upd={update_secs:.1f}s) | "
                 f"dup_sft={manifest.get('dup_sft_mean_delta', 0.0):+.2f} "
-                f"pi={update_stats['policy_loss']:+.4f} ovf={update_stats['oracle_value_loss']:.4f}(EV={update_stats['oracle_ev']:.2f}) "
+                f"pi={update_stats['policy_loss']:+.4f} "
+                f"ovf={update_stats['oracle_value_loss']:.4f}/{update_stats['oracle_val_loss']:.4f}(EV={update_stats['oracle_ev']:+.2f}) "
                 f"kl={update_stats['kl_to_sft']:.4f} ent={update_stats['entropy']:.3f} "
                 f"clip={update_stats['clip_frac']:.3f} logp={update_stats['first_logp_diff_mean']:.5f} vram={vram_gb:.1f}G",
                 flush=True,

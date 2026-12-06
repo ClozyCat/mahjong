@@ -309,8 +309,10 @@ def test_v4_ppo_epoch_update_parity_and_oracle_buffer(tmp_path: Path) -> None:
         oracle_optimizer=oracle_opt,
         oracle_epochs=1,
         oracle_replay_buffer=buf,
+        oracle_subsample=0.5,
     )
     assert stats["first_logp_diff_max"] < 1e-4
     assert np.isfinite(stats["loss"])
     assert np.isfinite(stats["oracle_value_loss"])
+    assert np.isfinite(stats["oracle_val_loss"])
     assert stats["oracle_buf_shards"] == 1.0
