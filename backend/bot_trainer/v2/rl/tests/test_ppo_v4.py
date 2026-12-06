@@ -90,7 +90,17 @@ def test_v4_gpu_infer_server_wire_protocol_roundtrip() -> None:
         decode_event_sequence_v4_gpu,
     )
 
-    cfg = ModelConfig.v4_default(channels=64, transformer_d_model=64, transformer_heads=4, transformer_layers=1)
+    cfg = ModelConfig(
+        tile_plane_count=34,
+        scalar_feature_count=26,
+        discard_sequence_length=128,
+        discard_event_feature_count=48,
+        channels=64,
+        arch_version=4,
+        transformer_d_model=64,
+        transformer_heads=4,
+        transformer_layers=1,
+    )
     model = GuobiaoTransformerActor(cfg).eval()
     ref = GuobiaoTransformerActor(cfg).eval()
 
@@ -175,7 +185,17 @@ def test_v4_ppo_epoch_update_parity_and_oracle_buffer(tmp_path: Path) -> None:
     )
 
     torch.manual_seed(7)
-    cfg = ModelConfig.v4_default(channels=64, transformer_d_model=64, transformer_heads=4, transformer_layers=1)
+    cfg = ModelConfig(
+        tile_plane_count=34,
+        scalar_feature_count=26,
+        discard_sequence_length=128,
+        discard_event_feature_count=48,
+        channels=64,
+        arch_version=4,
+        transformer_d_model=64,
+        transformer_heads=4,
+        transformer_layers=1,
+    )
     model = GuobiaoTransformerActor(cfg)
     ref = GuobiaoTransformerActor(cfg)
     ref.load_state_dict(model.state_dict())
