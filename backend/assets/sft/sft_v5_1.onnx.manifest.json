@@ -1,0 +1,28 @@
+{
+  "created_at_utc": "2026-12-06T14:37:30.422152+00:00",
+  "onnx": "backend/bot_trainer/v2/rl/runs/ppo_v5_1_a3000/best_ppo.onnx",
+  "checkpoint": "backend/bot_trainer/v2/rl/runs/ppo_v5_1_a3000/best_ppo.pt",
+  "model_config": {
+    "tile_plane_count": 34,
+    "scalar_feature_count": 26,
+    "discard_sequence_length": 128,
+    "discard_event_feature_count": 48,
+    "channels": 160,
+    "arch_version": 4,
+    "transformer_d_model": 192,
+    "transformer_layers": 3,
+    "transformer_heads": 6
+  },
+  "outputs": [
+    "discard_logits",
+    "claim_logits",
+    "self_kong_logits",
+    "hu_logits",
+    "value_for_risk",
+    "fan_value",
+    "qualifying_fan_value",
+    "opponent_tenpai_logits",
+    "opponent_risk_logits"
+  ],
+  "exported_component": "guobiao_transformer_actor"
+}
