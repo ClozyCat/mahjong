@@ -107,10 +107,72 @@ pub(crate) fn neural_decision_scores_for_context(
     Some((scores, features))
 }
 
+fn split_ensemble_paths(path: &Path) -> Option<Vec<PathBuf>> {
+    let raw = path.to_str()?;
+    if !raw.contains(',') {
+        return None;
+    }
+    let parts: Vec<PathBuf> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    (parts.len() >= 2).then_some(parts)
+}
+
+fn average_neural_scores(scores_list: &[NeuralDecisionScores]) -> Option<NeuralDecisionScores> {
+    let first = scores_list.first()?;
+    if scores_list.len() == 1 {
+        return Some(first.clone());
+    }
+    let inv_n = 1.0 / (scores_list.len() as f32);
+    let mut out = NeuralDecisionScores {
+        feature_version: first.feature_version,
+        discard_logits: [0.0; TILE_KIND_COUNT],
+        claim_logits: [0.0; CLAIM_ACTION_COUNT],
+        self_kong_logits: [0.0; SELF_KONG_ACTION_COUNT],
+        hu_logits: [0.0; 2],
+        value_for_risk: 0.0,
+        qualifying_fan_value: 0.0,
+        risk_logits: [0.0; TILE_KIND_COUNT],
+        opponent_tenpai_logits: [0.0; 3],
+        opponent_risk_logits: [[0.0; TILE_KIND_COUNT]; 3],
+    };
+    for s in scores_list {
+        for i in 0..TILE_KIND_COUNT {
+            out.discard_logits[i] += s.discard_logits[i] * inv_n;
+            out.risk_logits[i] += s.risk_logits[i] * inv_n;
+        }
+        for i in 0..CLAIM_ACTION_COUNT {
+            out.claim_logits[i] += s.claim_logits[i] * inv_n;
+        }
+        for i in 0..SELF_KONG_ACTION_COUNT {
+            out.self_kong_logits[i] += s.self_kong_logits[i] * inv_n;
+        }
+        for i in 0..2 {
+            out.hu_logits[i] += s.hu_logits[i] * inv_n;
+        }
+        out.value_for_risk += s.value_for_risk * inv_n;
+        out.qualifying_fan_value += s.qualifying_fan_value * inv_n;
+        for opp in 0..3 {
+            out.opponent_tenpai_logits[opp] += s.opponent_tenpai_logits[opp] * inv_n;
+            for t in 0..TILE_KIND_COUNT {
+                out.opponent_risk_logits[opp][t] += s.opponent_risk_logits[opp][t] * inv_n;
+            }
+        }
+    }
+    Some(out)
+}
+
 pub(crate) fn model_feature_version(model_path: Option<&Path>) -> FeatureVersion {
     if let Some(path) = model_path {
         if super::batch_infer::parse_gpu_model_id(path).is_some() {
             return super::batch_infer::active_feature_version();
+        }
+        if let Some(parts) = split_ensemble_paths(path) {
+            let resolved = resolve_model_path(&parts[0]);
+            return detect_feature_version_from_manifest(&resolved);
         }
     }
     let resolved = model_path
@@ -170,6 +232,26 @@ pub(crate) struct RankedClaimScore {
     pub(crate) logit: f32,
 }
 
+fn run_single_model_session(path: &Path, features: BotFeaturesV2) -> Option<NeuralDecisionScores> {
+    let resolved = resolve_model_path(path);
+    CACHED_SESSIONS
+        .with(|sessions| {
+            let session = *sessions
+                .borrow_mut()
+                .entry(resolved.clone())
+                .or_insert_with(|| {
+                    // ORT Session destruction can block during arena worker teardown on
+                    // Windows. Arena processes are short-lived, so keep per-thread sessions
+                    // alive until process exit and let the OS reclaim them.
+                    Box::leak(Box::new(RefCell::new(OrtNeuralSession::new(
+                        resolved.clone(),
+                    ))))
+                });
+            session.borrow_mut().run(features)
+        })
+        .ok()
+}
+
 pub(crate) fn neural_decision_scores_for_features(
     model_path: Option<&Path>,
     features: BotFeaturesV2,
@@ -178,21 +260,21 @@ pub(crate) fn neural_decision_scores_for_features(
         if let Some(model_id) = super::batch_infer::parse_gpu_model_id(path) {
             return super::batch_infer::infer_via_gpu_client(model_id, &features);
         }
-        let path = resolve_model_path(path);
-        return CACHED_SESSIONS
-            .with(|sessions| {
-                let session = *sessions
-                    .borrow_mut()
-                    .entry(path.clone())
-                    .or_insert_with(|| {
-                        // ORT Session destruction can block during arena worker teardown on
-                        // Windows. Arena processes are short-lived, so keep per-thread sessions
-                        // alive until process exit and let the OS reclaim them.
-                        Box::leak(Box::new(RefCell::new(OrtNeuralSession::new(path.clone()))))
-                    });
-                session.borrow_mut().run(features)
-            })
-            .ok();
+        if let Some(parts) = split_ensemble_paths(path) {
+            let mut results = Vec::with_capacity(parts.len());
+            for (idx, part) in parts.iter().enumerate() {
+                let feat = if idx + 1 == parts.len() {
+                    features.clone()
+                } else {
+                    features.clone()
+                };
+                if let Some(scores) = run_single_model_session(part, feat) {
+                    results.push(scores);
+                }
+            }
+            return average_neural_scores(&results);
+        }
+        return run_single_model_session(path, features);
     }
     shared_session().lock().ok()?.run(features).ok()
 }
