@@ -41,9 +41,18 @@ pub struct SearchConfig {
     /// Top-K neural discard candidates expanded in 2-ply 1-shanten lookahead.
     #[serde(default = "default_top_k")]
     pub top_k: usize,
-    /// Enable public-meld opponent threat weighting & late-wall folding adjustment.
+    /// Enable public-meld opponent threat weighting & push-fold dynamic defense.
     #[serde(default = "default_dynamic_defense")]
     pub dynamic_defense: bool,
+    /// Additional threat-weighted deal-in risk penalty scale (in logits per unit threat*P_ron).
+    #[serde(default = "default_defense_risk_weight")]
+    pub defense_risk_weight: f32,
+    /// Number of Common-Random-Number (CRN) next-draw belief rollouts on tight contested turns (0 disables).
+    #[serde(default)]
+    pub belief_rollout_draws: usize,
+    /// Weight converting CRN 1-ply neural value delta into discard logits.
+    #[serde(default = "default_belief_value_weight")]
+    pub belief_value_weight: f32,
 }
 
 impl Default for SearchConfig {
@@ -58,6 +67,9 @@ impl Default for SearchConfig {
             claim_risk_weight: default_claim_risk_weight(),
             top_k: default_top_k(),
             dynamic_defense: default_dynamic_defense(),
+            defense_risk_weight: default_defense_risk_weight(),
+            belief_rollout_draws: 0,
+            belief_value_weight: default_belief_value_weight(),
         }
     }
 }
@@ -72,15 +84,15 @@ impl SearchConfig {
 }
 
 fn default_tenpai_ev_weight() -> f32 {
-    1.8
+    6.0
 }
 
 fn default_shanten1_ev_weight() -> f32 {
-    2.4
+    10.0
 }
 
 fn default_claim_lookahead() -> bool {
-    true
+    false
 }
 
 fn default_claim_value_weight() -> f32 {
@@ -101,6 +113,14 @@ fn default_top_k() -> usize {
 
 fn default_dynamic_defense() -> bool {
     true
+}
+
+fn default_defense_risk_weight() -> f32 {
+    4.5
+}
+
+fn default_belief_value_weight() -> f32 {
+    12.0
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -502,9 +522,11 @@ fn evaluate_shanten1_exact_ev(
     expected_ev
 }
 
-/// Stage 4 Discard Search: combines neural policy prior + threat-weighted defense + exact 8-fan
-/// tenpai EV + exact 2-ply 1-shanten -> >=8-fan tenpai ukeire search.
+/// Stage 4 Discard Search: combines neural policy prior + push/fold threat-weighted defense
+/// + exact 8-fan tenpai EV + exact 2-ply 1-shanten -> >=8-fan tenpai ukeire search
+/// + optional CRN 1-ply neural belief rollout on tight contested turns.
 pub(crate) fn search_discard_logits(
+    model_path: Option<&Path>,
     context: &BotContext,
     features: &BotFeaturesV2,
     scores: &NeuralDecisionScores,
@@ -537,6 +559,7 @@ pub(crate) fn search_discard_logits(
 
     // 1. Exact >=8-fan tenpai EV across all legal discards (scores both tsumo & ron exact payoffs).
     let mut any_qualifying_tenpai = false;
+    let mut best_tenpai_ev = 0.0_f32;
     for d in 0..TILE_KIND_COUNT {
         if !features.discard_mask[d] || own_counts[d] == 0 {
             continue;
@@ -560,6 +583,7 @@ pub(crate) fn search_discard_logits(
         );
         if summary.qualifying {
             any_qualifying_tenpai = true;
+            best_tenpai_ev = best_tenpai_ev.max(summary.ev);
             tenpai_summaries[d] = summary;
             if search.tenpai_ev_weight > 0.0 {
                 adjusted[d] += search.tenpai_ev_weight * summary.ev;
@@ -567,27 +591,33 @@ pub(crate) fn search_discard_logits(
         }
     }
 
-    // 2. Public-meld opponent fan-threat scaling + late-wall folding when not tenpai.
-    if search.dynamic_defense {
+    // 2. Push/Fold calibrated opponent-threat defense (unclamped, adapts sharply to our tenpai EV & hand value).
+    if search.dynamic_defense && search.defense_risk_weight > 0.0 {
         let threat_mult = opponent_threat_multipliers(context);
-        let late_non_tenpai_boost = if !any_qualifying_tenpai && context.wall_tiles_remaining <= 20
-        {
-            0.35 * ((20 - context.wall_tiles_remaining.max(0)) as f32 / 20.0)
+        let norm_val = if scores.value_for_risk.is_finite() {
+            (scores.value_for_risk / 0.14).clamp(-1.0, 1.0)
         } else {
             0.0
         };
+        // Push harder when holding high-EV tenpai; fold much harder when non-tenpai / weak hand / late wall.
+        let offense_strength = (best_tenpai_ev * 2.2 + 0.45 * norm_val).clamp(-0.7, 1.0);
+        let late_wall_boost = if !any_qualifying_tenpai && context.wall_tiles_remaining <= 24 {
+            0.45 * ((24 - context.wall_tiles_remaining.max(0)) as f32 / 24.0)
+        } else {
+            0.0
+        };
+        let defense_scale = (1.0 - 0.55 * offense_strength + late_wall_boost).clamp(0.35, 1.85);
         for d in 0..TILE_KIND_COUNT {
             if !features.discard_mask[d] || !adjusted[d].is_finite() {
                 continue;
             }
-            let mut extra_risk = 0.0_f32;
+            let mut threat_risk = 0.0_f32;
             for opp in 0..3 {
                 let p_ron = opp_tenpai[opp] * sigmoid(scores.opponent_risk_logits[opp][d]);
-                let excess_mult = (threat_mult[opp] - 1.0).max(0.0);
-                extra_risk += (excess_mult + late_non_tenpai_boost) * p_ron;
+                threat_risk += threat_mult[opp] * p_ron;
             }
-            if extra_risk.is_finite() && extra_risk > 0.0 {
-                adjusted[d] -= 0.75 * extra_risk;
+            if threat_risk.is_finite() && threat_risk > 0.0 {
+                adjusted[d] -= search.defense_risk_weight * defense_scale * threat_risk;
             }
         }
     }
@@ -607,7 +637,6 @@ pub(crate) fn search_discard_logits(
         if ranked.len() >= 2 {
             let best_logit = ranked[0].1;
             let second_logit = ranked[1].1;
-            // Only invest 2-ply lookahead when at least two discards are plausibly competitive.
             if best_logit - second_logit <= 2.4 {
                 let k = search.top_k.clamp(2, 6).min(ranked.len());
                 for &(d, logit) in ranked.iter().take(k) {
@@ -639,7 +668,168 @@ pub(crate) fn search_discard_logits(
         }
     }
 
+    // 4. Optional CRN 1-ply neural belief rollout on tight contested non-tenpai turns.
+    if allow_shanten1
+        && !any_qualifying_tenpai
+        && search.belief_rollout_draws > 0
+        && search.belief_value_weight > 0.0
+        && context.wall_tiles_remaining >= 8
+    {
+        apply_crn_belief_rollout(
+            model_path,
+            context,
+            features,
+            &own_counts,
+            &unknown_counts,
+            search,
+            &mut adjusted,
+        );
+    }
+
     (adjusted, tenpai_summaries)
+}
+
+fn simulate_discard_and_draw_context(
+    context: &BotContext,
+    discard_idx: usize,
+    draw_idx: usize,
+) -> Option<BotContext> {
+    let discard_key = TILE_KEYS[discard_idx];
+    let draw_key = TILE_KEYS[draw_idx];
+    let mut next = context.clone();
+    let pos = next
+        .player
+        .concealed_tiles
+        .iter()
+        .position(|t| !t.is_flower && t.tile_key == discard_key)?;
+    next.player.concealed_tiles.remove(pos);
+    next.player.concealed_tile_counts[discard_idx] =
+        next.player.concealed_tile_counts[discard_idx].saturating_sub(1);
+
+    let draw_id = format!("sim_{draw_key}");
+    next.player
+        .concealed_tiles
+        .push(crate::projection::bot_view::BotTileView {
+            tile_id: draw_id.clone(),
+            tile_key: draw_key.to_string(),
+            is_flower: false,
+        });
+    next.player.concealed_tile_counts[draw_idx] =
+        next.player.concealed_tile_counts[draw_idx].saturating_add(1);
+    next.drawn_tile_id = Some(draw_id);
+    next.visible_tile_keys.push(discard_key.to_string());
+    if let Some(own_river) = next.opponent_discards_by_seat.get_mut(context.seat_index) {
+        own_river.push(discard_key.to_string());
+    }
+    next.table_events.push(BotTableEventView {
+        seat_index: context.seat_index,
+        tile_key: discard_key.to_string(),
+        event_kind: crate::core::state::TABLE_EVENT_HAND_CUT,
+    });
+    next.wall_tiles_remaining = (next.wall_tiles_remaining - 4).max(1);
+    next.restricted_discard_tile_key = None;
+    next.self_kong_candidates.clear();
+    next.claim_options.clear();
+    next.last_discard_tile_key = None;
+    Some(next)
+}
+
+fn apply_crn_belief_rollout(
+    model_path: Option<&Path>,
+    context: &BotContext,
+    features: &BotFeaturesV2,
+    own_counts: &[u8; TILE_KIND_COUNT],
+    unknown_counts: &[u8; TILE_KIND_COUNT],
+    search: &SearchConfig,
+    adjusted: &mut [f32; TILE_KIND_COUNT],
+) {
+    let mut ranked: Vec<(usize, f32)> = (0..TILE_KIND_COUNT)
+        .filter(|&d| features.discard_mask[d] && own_counts[d] > 0 && adjusted[d].is_finite())
+        .map(|d| (d, adjusted[d]))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    if ranked.len() < 2 || ranked[0].1 - ranked[1].1 > 0.75 {
+        return;
+    }
+
+    let cands: Vec<usize> = ranked
+        .iter()
+        .take(3)
+        .filter(|&&(_, l)| ranked[0].1 - l <= 0.75)
+        .map(|&(d, _)| d)
+        .collect();
+    if cands.len() < 2 {
+        return;
+    }
+
+    // Select M deterministic high-probability useful live draws shared across ALL candidates (CRN).
+    let mut draw_pool: Vec<(usize, u8, u8)> = (0..TILE_KIND_COUNT)
+        .filter_map(|t| {
+            let rem = unknown_counts[t];
+            if rem == 0 || own_counts[t] >= 4 {
+                return None;
+            }
+            let rel = if own_counts[t] > 0 {
+                2
+            } else if t < HONOR_TILE_START {
+                let s = (t / 9) * 9;
+                let r = t % 9;
+                if (r > 0 && own_counts[s + r - 1] > 0) || (r < 8 && own_counts[s + r + 1] > 0) {
+                    2
+                } else if (r > 1 && own_counts[s + r - 2] > 0) || (r < 7 && own_counts[s + r + 2] > 0)
+                {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            (rel > 0).then_some((t, rel, rem))
+        })
+        .collect();
+    draw_pool.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+    draw_pool.truncate(search.belief_rollout_draws.clamp(2, 12));
+    if draw_pool.is_empty() {
+        return;
+    }
+
+    let weight_sum: f32 = draw_pool.iter().map(|&(_, _, rem)| f32::from(rem)).sum();
+    if weight_sum <= 0.0 {
+        return;
+    }
+
+    let mut cand_vals = Vec::with_capacity(cands.len());
+    for &d in &cands {
+        let mut expected_v = 0.0_f32;
+        let mut ok_weight = 0.0_f32;
+        for &(t, _, rem) in &draw_pool {
+            let Some(next_ctx) = simulate_discard_and_draw_context(context, d, t) else {
+                continue;
+            };
+            let Some((next_scores, _)) =
+                super::neural::neural_decision_scores_for_context(model_path, &next_ctx)
+            else {
+                return;
+            };
+            let w = f32::from(rem);
+            expected_v += w * next_scores.value_for_risk;
+            ok_weight += w;
+        }
+        if ok_weight > 0.0 {
+            cand_vals.push((d, expected_v / ok_weight));
+        }
+    }
+    if cand_vals.len() < 2 {
+        return;
+    }
+    let mean_v = cand_vals.iter().map(|&(_, v)| v).sum::<f32>() / (cand_vals.len() as f32);
+    for (d, v) in cand_vals {
+        let bonus = search.belief_value_weight * (v - mean_v).clamp(-0.25, 0.25);
+        if bonus.is_finite() {
+            adjusted[d] += bonus;
+        }
+    }
 }
 
 fn masked_softmax_claims(
@@ -791,6 +981,7 @@ pub(crate) fn search_claim_logits(
         };
 
         let (post_discard_logits, post_tenpai_summaries) = search_discard_logits(
+            model_path,
             &post_ctx,
             &post_features,
             &post_scores,
@@ -952,7 +1143,7 @@ mod tests {
         };
         let search = SearchConfig::tactical_default();
         let (logits, summaries) =
-            search_discard_logits(&ctx, &features, &scores, None, &search, true);
+            search_discard_logits(None, &ctx, &features, &scores, None, &search, true);
         let t9_idx = tile_index("t9").unwrap();
         let w2_idx = tile_index("w2").unwrap();
         assert!(summaries[t9_idx].qualifying);

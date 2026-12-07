@@ -222,6 +222,7 @@ pub(crate) fn choose_active_turn_decision_with_config_and_rng(
             }
         } else {
             select_neural_only_active_turn_action_with_search(
+                path,
                 context,
                 &features,
                 &scores,
@@ -1089,6 +1090,7 @@ fn select_neural_only_active_turn_action(
     risk_config: Option<&RiskConfig>,
 ) -> Option<BotAction> {
     select_neural_only_active_turn_action_with_search(
+        None,
         context,
         features,
         scores,
@@ -1098,6 +1100,7 @@ fn select_neural_only_active_turn_action(
 }
 
 fn select_neural_only_active_turn_action_with_search(
+    model_path: Option<&std::path::Path>,
     context: &BotContext,
     features: &BotFeaturesV2,
     scores: &NeuralDecisionScores,
@@ -1108,7 +1111,7 @@ fn select_neural_only_active_turn_action_with_search(
         return Some(action);
     }
     let (discard_logits, _) =
-        search_discard_logits(context, features, scores, risk_config, search, true);
+        search_discard_logits(model_path, context, features, scores, risk_config, search, true);
     select_neural_only_discard_action(
         context,
         &rank_masked_discards_with_features(context, features, &discard_logits),

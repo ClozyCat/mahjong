@@ -39,6 +39,8 @@ struct ArenaArgs {
     baseline_search: bool,
     candidate_search_tenpai: Option<f32>,
     candidate_search_shanten1: Option<f32>,
+    candidate_search_def_weight: Option<f32>,
+    candidate_search_belief_draws: Option<usize>,
     candidate_search_no_claim: bool,
     candidate_search_no_defense: bool,
     candidate_search_claim_val: Option<f32>,
@@ -215,6 +217,8 @@ fn main() -> Result<()> {
     let mut candidate_config = resolve_policy(&args.candidate, args.candidate_model.as_deref())?;
     if let Some(risk_weight) = args.candidate_risk_weight {
         candidate_config.discard_base_risk_weight = risk_weight;
+        candidate_config.discard_max_risk_weight = (risk_weight * 1.6).max(1.45);
+        candidate_config.discard_value_risk_range = (risk_weight * 0.55).max(0.55);
     }
     if let Some(value_scale) = args.candidate_value_scale {
         candidate_config.discard_value_scale = value_scale;
@@ -226,6 +230,12 @@ fn main() -> Result<()> {
         }
         if let Some(w) = args.candidate_search_shanten1 {
             candidate_config.search.shanten1_ev_weight = w;
+        }
+        if let Some(w) = args.candidate_search_def_weight {
+            candidate_config.search.defense_risk_weight = w;
+        }
+        if let Some(m) = args.candidate_search_belief_draws {
+            candidate_config.search.belief_rollout_draws = m;
         }
         if args.candidate_search_no_claim {
             candidate_config.search.claim_lookahead = false;
@@ -830,6 +840,8 @@ fn parse_args() -> Result<ArenaArgs> {
     let mut baseline_search = false;
     let mut candidate_search_tenpai: Option<f32> = None;
     let mut candidate_search_shanten1: Option<f32> = None;
+    let mut candidate_search_def_weight: Option<f32> = None;
+    let mut candidate_search_belief_draws: Option<usize> = None;
     let mut candidate_search_no_claim = false;
     let mut candidate_search_no_defense = false;
     let mut candidate_search_claim_val: Option<f32> = None;
@@ -866,6 +878,14 @@ fn parse_args() -> Result<ArenaArgs> {
             "--candidate-search-shanten1" => {
                 candidate_search_shanten1 =
                     Some(next_arg(&mut args, "--candidate-search-shanten1")?.parse()?)
+            }
+            "--candidate-search-def-weight" => {
+                candidate_search_def_weight =
+                    Some(next_arg(&mut args, "--candidate-search-def-weight")?.parse()?)
+            }
+            "--candidate-search-belief" => {
+                candidate_search_belief_draws =
+                    Some(next_arg(&mut args, "--candidate-search-belief")?.parse()?)
             }
             "--candidate-search-no-claim" => candidate_search_no_claim = true,
             "--candidate-search-no-defense" => candidate_search_no_defense = true,
@@ -911,6 +931,8 @@ fn parse_args() -> Result<ArenaArgs> {
         baseline_search,
         candidate_search_tenpai,
         candidate_search_shanten1,
+        candidate_search_def_weight,
+        candidate_search_belief_draws,
         candidate_search_no_claim,
         candidate_search_no_defense,
         candidate_search_claim_val,
