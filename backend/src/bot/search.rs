@@ -84,11 +84,11 @@ impl SearchConfig {
 }
 
 fn default_tenpai_ev_weight() -> f32 {
-    6.0
+    0.0
 }
 
 fn default_shanten1_ev_weight() -> f32 {
-    10.0
+    0.0
 }
 
 fn default_claim_lookahead() -> bool {
@@ -116,7 +116,7 @@ fn default_dynamic_defense() -> bool {
 }
 
 fn default_defense_risk_weight() -> f32 {
-    4.5
+    12.0
 }
 
 fn default_belief_value_weight() -> f32 {
@@ -1141,7 +1141,8 @@ mod tests {
             opponent_tenpai_logits: [-3.0; 3],
             opponent_risk_logits: [[-4.0; TILE_KIND_COUNT]; 3],
         };
-        let search = SearchConfig::tactical_default();
+        let mut search = SearchConfig::tactical_default();
+        search.tenpai_ev_weight = 6.0;
         let (logits, summaries) =
             search_discard_logits(None, &ctx, &features, &scores, None, &search, true);
         let t9_idx = tile_index("t9").unwrap();
@@ -1167,5 +1168,17 @@ mod tests {
         assert!(mults[0] >= 1.50, "expected high flush+3meld threat, got {}", mults[0]);
         assert_eq!(mults[1], 1.0);
         assert_eq!(mults[2], 1.0);
+    }
+
+    #[test]
+    fn tactical_default_uses_verified_push_fold_defense_params() {
+        let cfg = SearchConfig::tactical_default();
+        assert!(cfg.enabled);
+        assert!(cfg.dynamic_defense);
+        assert!(!cfg.claim_lookahead);
+        assert_eq!(cfg.tenpai_ev_weight, 0.0);
+        assert_eq!(cfg.shanten1_ev_weight, 0.0);
+        assert_eq!(cfg.defense_risk_weight, 12.0);
+        assert_eq!(cfg.belief_rollout_draws, 0);
     }
 }

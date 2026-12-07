@@ -24,8 +24,10 @@ pub(crate) fn seat_blocks_public_records(seat: &SeatState) -> bool {
 }
 
 pub(crate) fn policy_config_for_seat(_room: &RoomState, seat_index: usize) -> BotPolicyConfig {
-    BotPolicyConfig::default_with_model(
+    let mut cfg = BotPolicyConfig::default_with_model(
         format!("sft-seat-{seat_index}"),
         Some(default_model_path().to_string()),
-    )
+    );
+    cfg.search = crate::bot::policy::search_config_from_env();
+    cfg
 }

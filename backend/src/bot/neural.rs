@@ -178,6 +178,9 @@ pub(crate) fn model_feature_version(model_path: Option<&Path>) -> FeatureVersion
     let resolved = model_path
         .map(resolve_model_path)
         .unwrap_or_else(model_path_from_env);
+    if let Some(parts) = split_ensemble_paths(&resolved) {
+        return detect_feature_version_from_manifest(&resolve_model_path(&parts[0]));
+    }
     detect_feature_version_from_manifest(&resolved)
 }
 
@@ -275,6 +278,16 @@ pub(crate) fn neural_decision_scores_for_features(
             return average_neural_scores(&results);
         }
         return run_single_model_session(path, features);
+    }
+    let env_path = model_path_from_env();
+    if let Some(parts) = split_ensemble_paths(&env_path) {
+        let mut results = Vec::with_capacity(parts.len());
+        for part in &parts {
+            if let Some(scores) = run_single_model_session(part, features.clone()) {
+                results.push(scores);
+            }
+        }
+        return average_neural_scores(&results);
     }
     shared_session().lock().ok()?.run(features).ok()
 }
@@ -460,9 +473,11 @@ fn load_session(model_path: &Path) -> Result<Session, ()> {
             model_path.display()
         );
     }
-    build_session_builder()?
+    let session = build_session_builder()?
         .commit_from_file(model_path)
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+    eprintln!("[neural] CPU EP loaded for: {}", model_path.display());
+    Ok(session)
 }
 
 fn run_session(session: &mut Session, features: BotFeaturesV2) -> Result<NeuralDecisionScores, ()> {

@@ -393,16 +393,18 @@ pub(crate) fn choose_neural_claim_decision_with_config_and_rng(
     })
 }
 
+pub(crate) fn search_config_from_env() -> SearchConfig {
+    match env::var("MAHJONG_BOT_SEARCH").ok().as_deref() {
+        Some("0" | "false" | "FALSE" | "off" | "OFF") => SearchConfig::default(),
+        _ => SearchConfig::tactical_default(),
+    }
+}
+
 pub(crate) fn bot_policy_config_from_env() -> BotPolicyConfig {
     let model_path = env::var("MAHJONG_BOT_MODEL_PATH")
         .unwrap_or_else(|_| crate::bot_config::SFT_MODEL_PATH.to_string());
     let mut cfg = BotPolicyConfig::default_with_model("env-neural", Some(model_path));
-    if matches!(
-        env::var("MAHJONG_BOT_SEARCH").ok().as_deref(),
-        Some("1" | "true" | "TRUE" | "on" | "ON")
-    ) {
-        cfg.search = SearchConfig::tactical_default();
-    }
+    cfg.search = search_config_from_env();
     cfg
 }
 
